@@ -33,12 +33,12 @@ Exit criteria: app opens a workspace safely and reports scan status without modi
 Exit criteria: fixtures produce stable nodes/edges; repeated indexing is idempotent; edits/deletes are reflected; parser errors do not erase last-known-good data.
 
 ## Phase 3 — Graph browsing and inspection
-- Search by symbol/path/kind.
-- Project and file hierarchy.
-- Caller/callee neighborhood.
-- Node detail panel with summary, location, evidence, and freshness.
-- Progressive expansion, filters, graph size limits.
-- Open source location in configured editor.
+- [x] Search by symbol/path/kind. (`search_nodes` with parameterized kind filter; UI search box + kind dropdown.)
+- [x] Project and file hierarchy. (`list_files` with symbol counts + tombstone display; `list_children` drill-down.)
+- [x] Caller/callee neighborhood. (bounded BFS up to `depth` hops with per-edge evidence and size limit.)
+- [x] Node detail panel with summary, location, evidence, and freshness. (`get_node_detail`: incoming/outgoing edges with evidence rows, editor location, lifecycle badge.)
+- [x] Progressive expansion, filters, graph size limits. (limits + `truncated` flags end-to-end; graph accumulates per selection with reset.)
+- [x] Open source location in configured editor. (`EditorTarget` with canonical path validated inside workspace root; on-demand `get_source_snippet` reads disk, never stores raw code; "Open in editor" in UI.)
 
 Exit criteria: developer navigates from a feature/file to a symbol and inspects why a relationship exists.
 

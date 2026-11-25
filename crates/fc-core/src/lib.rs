@@ -22,4 +22,4 @@ pub mod storage;
 pub mod workspace;
 
 /// Contract/schema version negotiated between core and UI.
-pub const CONTRACT_VERSION: u32 = 1;
+pub const CONTRACT_VERSION: u32 = 2;

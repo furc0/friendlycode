@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Default capability for the main window: core IPC (invoke of the app commands) plus event listening.","local":true,"windows":["main"],"permissions":["core:default"]}}

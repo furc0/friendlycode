@@ -9,8 +9,8 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{
-    EdgeDto, EdgeType, FactState, NodeDto, NodeKind, Origin, SearchHit, SourceRange,
-    VerificationState,
+    EdgeDto, EdgeType, EvidenceDto, FactState, FileEntry, NodeDto, NodeKind, Origin, SearchHit,
+    SourceRange, VerificationState,
 };
 use crate::error::CoreError;
 
@@ -178,7 +178,50 @@ pub fn upsert_node(conn: &Connection, n: &NodeDto) -> Result<(), CoreError> {
             fact_state_str(n.lifecycle_state),
         ],
     )?;
+    // Persist the primary source location when known (Phase 3 navigation:
+    // "open in editor" and source snippets need line ranges; index.rs passes
+    // them through NodeDto.source_range). Replaced wholesale on re-index.
+    if let (Some(file_id), Some(range)) = (n.file_id.as_deref(), n.source_range.as_ref()) {
+        conn.execute("DELETE FROM node_locations WHERE node_id = ?1", [&n.id])?;
+        conn.execute(
+            "INSERT INTO node_locations (node_id, file_id, start_byte, end_byte,
+                                         start_line, start_col, end_line, end_col, is_primary)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,1)",
+            params![
+                n.id,
+                file_id,
+                range.start_byte as i64,
+                range.end_byte as i64,
+                range.start_line as i64,
+                range.start_col as i64,
+                range.end_line as i64,
+                range.end_col as i64,
+            ],
+        )?;
+    }
     Ok(())
+}
+
+/// Primary source location of a node, if indexed.
+pub fn node_location(conn: &Connection, node_id: &str) -> Result<Option<SourceRange>, CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT start_byte, end_byte, start_line, start_col, end_line, end_col
+         FROM node_locations WHERE node_id = ?1 AND is_primary = 1 LIMIT 1",
+    )?;
+    let mut rows = stmt.query_map([node_id], |r| {
+        Ok(SourceRange {
+            start_byte: r.get::<_, i64>(0)? as u64,
+            end_byte: r.get::<_, i64>(1)? as u64,
+            start_line: r.get::<_, i64>(2)? as u32,
+            start_col: r.get::<_, i64>(3)? as u32,
+            end_line: r.get::<_, i64>(4)? as u32,
+            end_col: r.get::<_, i64>(5)? as u32,
+        })
+    })?;
+    match rows.next() {
+        Some(r) => Ok(Some(r?)),
+        None => Ok(None),
+    }
 }
 
 pub fn kind_str(k: NodeKind) -> &'static str {
@@ -295,7 +338,11 @@ pub fn get_node(conn: &Connection, id: &str) -> Result<Option<NodeDto>, CoreErro
     )?;
     let mut rows = stmt.query_map([id], map_node)?;
     match rows.next() {
-        Some(r) => Ok(Some(r?)),
+        Some(r) => {
+            let mut node = r?;
+            node.source_range = node_location(conn, &node.id)?;
+            Ok(Some(node))
+        }
         None => Ok(None),
     }
 }
@@ -329,39 +376,58 @@ pub fn search_nodes(
     conn: &Connection,
     workspace_id: &str,
     text: &str,
+    kinds: &[NodeKind],
     limit: u32,
 ) -> Result<Vec<SearchHit>, CoreError> {
     let like = format!("%{}%", text.replace('%', "\\%").to_lowercase());
-    let mut stmt = conn.prepare(
+    // Purely positional placeholders (?N) — every occurrence gets its own
+    // slot, so binding order is unambiguous. The optional kind filter is
+    // built from bound placeholders only, never interpolated values.
+    let mut sql = String::from(
         "SELECT id, kind, canonical_key, name, qualified_name, workspace_id, file_id,
-                parent_id, language, signature, content_hash, extractor_version,
-                lifecycle_state, created_at, updated_at,
-                CASE
-                  WHEN lower(name) = lower(:q) THEN 1000
-                  WHEN lower(name) LIKE lower(:q) || '%' THEN 500
-                  WHEN lower(qualified_name) LIKE lower(:q) || '%' THEN 300
-                  ELSE 100
-                END AS score
+                 parent_id, language, signature, content_hash, extractor_version,
+                 lifecycle_state, created_at, updated_at,
+                 CASE
+                   WHEN lower(name) = ?2 THEN 1000
+                   WHEN lower(name) LIKE ?2 || '%' THEN 500
+                   WHEN lower(qualified_name) LIKE ?2 || '%' THEN 300
+                   ELSE 100
+                 END AS score
          FROM nodes
-         WHERE workspace_id = :ws
+         WHERE workspace_id = ?1
            AND lifecycle_state != 'removed'
-           AND (lower(name) LIKE :like ESCAPE '\\'
-                OR lower(qualified_name) LIKE :like ESCAPE '\\'
-                OR lower(canonical_key) LIKE :like ESCAPE '\\')
-         ORDER BY score DESC, name ASC
-         LIMIT :limit",
-    )?;
+           AND (lower(name) LIKE ?3 ESCAPE '\\'
+                OR lower(qualified_name) LIKE ?3 ESCAPE '\\'
+                OR lower(canonical_key) LIKE ?3 ESCAPE '\\')",
+    );
+    let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = vec![
+        Box::new(workspace_id.to_string()),
+        Box::new(text.to_lowercase()),
+        Box::new(like),
+    ];
+    if !kinds.is_empty() {
+        sql.push_str(" AND kind IN (");
+        for (i, k) in kinds.iter().enumerate() {
+            if i > 0 {
+                sql.push(',');
+            }
+            sql.push_str(&format!("?{}", params.len() + 1));
+            params.push(Box::new(kind_str_pub(*k).to_string()));
+        }
+        sql.push(')');
+    }
+    sql.push_str(" ORDER BY score DESC, name ASC LIMIT ?");
+    sql.push_str(&(params.len() + 1).to_string());
+    params.push(Box::new(limit as i64));
+    let refs: Vec<&dyn rusqlite::types::ToSql> =
+        params.iter().map(|v| v.as_ref()).collect();
+    let mut stmt = conn.prepare(&sql)?;
     let hits = stmt
-        .query_map(
-            rusqlite::named_params! {
-                ":q": text, ":like": like, ":ws": workspace_id, ":limit": limit as i64
-            },
-            |r| {
-                let node = map_node(r)?;
-                let score: i64 = r.get(15)?;
-                Ok(SearchHit { node, score })
-            },
-        )?
+        .query_map(rusqlite::params_from_iter(refs.iter().copied()), |r| {
+            let node = map_node(r)?;
+            let score: i64 = r.get(15)?;
+            Ok(SearchHit { node, score })
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(hits)
 }
@@ -369,6 +435,58 @@ pub fn search_nodes(
 // ---------------------------------------------------------------------------
 // Edges & evidence
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod search_kind_tests {
+    use super::*;
+
+    fn fixture(name: &str, kind: NodeKind) -> NodeDto {
+        NodeDto {
+            id: format!("n-{name}"),
+            kind,
+            canonical_key: format!("function:{name}"),
+            name: name.into(),
+            qualified_name: name.into(),
+            workspace_id: "w1".into(),
+            file_id: None,
+            parent_id: None,
+            language: Some("rust".into()),
+            source_range: None,
+            signature: None,
+            content_hash: None,
+            extractor_version: None,
+            lifecycle_state: FactState::Current,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn search_filters_by_kinds_when_given() {
+        let conn = open_db_memory().unwrap();
+        upsert_workspace(
+            &conn,
+            &NewWorkspace {
+                id: "w1".into(),
+                key: "k1".into(),
+                root_path: "C:/g".into(),
+                name: "g".into(),
+            },
+        )
+        .unwrap();
+        upsert_node(&conn, &fixture("alpha", NodeKind::Function)).unwrap();
+        upsert_node(&conn, &fixture("beta", NodeKind::Test)).unwrap();
+        let all = search_nodes(&conn, "w1", "a", &[], 10).unwrap();
+        assert_eq!(all.len(), 2);
+        let only_tests = search_nodes(&conn, "w1", "a", &[NodeKind::Test], 10).unwrap();
+        assert_eq!(only_tests.len(), 1);
+        assert_eq!(only_tests[0].node.kind, NodeKind::Test);
+        let two = search_nodes(&conn, "w1", "a", &[NodeKind::Test, NodeKind::Function], 10).unwrap();
+        assert_eq!(two.len(), 2, "two-kind filter must return both kinds");
+        let none = search_nodes(&conn, "w1", "zzz", &[NodeKind::Test], 10).unwrap();
+        assert!(none.is_empty());
+    }
+}
 
 fn origin_str(o: Origin) -> &'static str {
     match o {
@@ -685,6 +803,211 @@ pub fn mark_file_nodes_removed(conn: &Connection, file_id: &str) -> Result<usize
     Ok(n)
 }
 
+// ---------------------------------------------------------------------------
+// Phase 3 navigation: files, children, edges with evidence
+// ---------------------------------------------------------------------------
+
+/// Columns shared by FileEntry mappers: id, workspace_id, rel_path,
+/// content_hash, lifecycle_state, symbol_count, updated_at, language.
+const FILE_ENTRY_SQL: &str = "
+SELECT f.id, f.workspace_id, f.rel_path,
+       COALESCE(f.content_hash, ''), f.lifecycle_state,
+       COALESCE(s.cnt, 0), f.updated_at,
+       COALESCE(f.language, (
+           SELECT n.language FROM nodes n
+           WHERE n.file_id = f.id AND n.language IS NOT NULL
+           LIMIT 1
+       ))
+FROM files f
+LEFT JOIN (
+    SELECT file_id, COUNT(*) AS cnt FROM nodes
+    WHERE lifecycle_state != 'removed' AND kind != 'file' AND file_id IS NOT NULL
+    GROUP BY file_id
+) s ON s.file_id = f.id";
+
+fn map_file_entry(r: &rusqlite::Row) -> rusqlite::Result<FileEntry> {
+    let rel_path: String = r.get(2)?;
+    let state_s: String = r.get(4)?;
+    Ok(FileEntry {
+        id: r.get(0)?,
+        workspace_id: r.get(1)?,
+        name: rel_path.rsplit('/').next().unwrap_or(&rel_path).to_string(),
+        rel_path,
+        content_hash: r.get(3)?,
+        lifecycle_state: fact_state_from(&state_s),
+        symbol_count: r.get::<_, i64>(5)? as u64,
+        updated_at: r.get(6)?,
+        language: r.get(7)?,
+    })
+}
+
+/// All files of a workspace ordered by rel_path, including tombstones
+/// (lifecycle_state='removed') so the UI can grey them out.
+pub fn list_files(conn: &Connection, workspace_id: &str) -> Result<Vec<FileEntry>, CoreError> {
+    let sql = format!("{FILE_ENTRY_SQL} WHERE f.workspace_id = ?1 ORDER BY f.rel_path");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map([workspace_id], map_file_entry)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// One file row by id (None if absent).
+pub fn get_file(conn: &Connection, file_id: &str) -> Result<Option<FileEntry>, CoreError> {
+    let sql = format!("{FILE_ENTRY_SQL} WHERE f.id = ?1");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query_map([file_id], map_file_entry)?;
+    match rows.next() {
+        Some(r) => Ok(Some(r?)),
+        None => Ok(None),
+    }
+}
+
+/// Direct children of a node (file -> symbols, module -> items), ordered by
+/// kind then name. `truncated` = there is at least one more row beyond limit.
+pub fn list_children(
+    conn: &Connection,
+    parent_id: &str,
+    limit: u32,
+) -> Result<(Vec<NodeDto>, bool), CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, canonical_key, name, qualified_name, workspace_id, file_id,
+                parent_id, language, signature, content_hash, extractor_version,
+                lifecycle_state, created_at, updated_at
+         FROM nodes
+         WHERE parent_id = ?1 AND lifecycle_state != 'removed'
+         ORDER BY kind, name, id
+         LIMIT ?2",
+    )?;
+    let lim = (limit as u64).saturating_add(1) as i64;
+    let mut out: Vec<NodeDto> = Vec::new();
+    let mut rows = stmt.query_map(params![parent_id, lim], map_node)?;
+    let mut truncated = false;
+    while let Some(row) = rows.next() {
+        let mut node = row?;
+        if out.len() as u64 >= limit as u64 {
+            truncated = true;
+            break;
+        }
+        node.source_range = node_location(conn, &node.id)?;
+        out.push(node);
+    }
+    Ok((out, truncated))
+}
+
+/// Which side of an edge the queried node is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeDirection {
+    Incoming,
+    Outgoing,
+}
+
+/// Edges touching `node_id` in one direction, each with its evidence rows.
+/// `truncated` = at least one more edge exists beyond limit.
+pub fn edges_of(
+    conn: &Connection,
+    node_id: &str,
+    direction: EdgeDirection,
+    limit: u32,
+) -> Result<(Vec<EdgeDto>, bool), CoreError> {
+    let sql = match direction {
+        EdgeDirection::Incoming =>
+            "SELECT id, source_id, target_id, edge_type, origin, fact_state, verification,
+                    extractor_version, created_at, updated_at
+             FROM edges WHERE target_id = ?1 AND fact_state != 'removed'
+             ORDER BY edge_type, source_id, id
+             LIMIT ?2",
+        EdgeDirection::Outgoing =>
+            "SELECT id, source_id, target_id, edge_type, origin, fact_state, verification,
+                    extractor_version, created_at, updated_at
+             FROM edges WHERE source_id = ?1 AND fact_state != 'removed'
+             ORDER BY edge_type, target_id, id
+             LIMIT ?2",
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let lim = (limit as u64).saturating_add(1) as i64;
+    let mut edges: Vec<EdgeDto> = Vec::new();
+    let mut rows = stmt.query_map(params![node_id, lim], |r| {
+        let et: String = r.get(3)?;
+        let org: String = r.get(4)?;
+        let fs: String = r.get(5)?;
+        let ver: Option<String> = r.get(6)?;
+        Ok(EdgeDto {
+            id: r.get(0)?,
+            source_id: r.get(1)?,
+            target_id: r.get(2)?,
+            edge_type: edge_type_from(&et),
+            origin: origin_from(&org),
+            fact_state: fact_state_from(&fs),
+            verification: ver.as_deref().map(|v| match v {
+                "confirmed" => VerificationState::Confirmed,
+                "rejected" => VerificationState::Rejected,
+                "superseded" => VerificationState::Superseded,
+                _ => VerificationState::Proposed,
+            }),
+            extractor_version: r.get(7)?,
+            evidence: Vec::new(),
+            created_at: r.get(8)?,
+            updated_at: r.get(9)?,
+        })
+    })?;
+    let mut truncated = false;
+    while let Some(row) = rows.next() {
+        let edge = row?;
+        if edges.len() as u64 >= limit as u64 {
+            truncated = true;
+            break;
+        }
+        edges.push(edge);
+    }
+    for edge in edges.iter_mut() {
+        edge.evidence = evidence_for_edge(conn, &edge.id)?;
+    }
+    Ok((edges, truncated))
+}
+
+/// Evidence rows of one edge, ordered deterministically.
+pub fn evidence_for_edge(conn: &Connection, edge_id: &str) -> Result<Vec<EvidenceDto>, CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, edge_id, origin, file_id, start_line, start_col, end_line, end_col,
+                detail, source_hash, observed_at
+         FROM edge_evidence WHERE edge_id = ?1 ORDER BY start_line, start_col, id",
+    )?;
+    let rows = stmt
+        .query_map([edge_id], |r| {
+            let org: String = r.get(2)?;
+            let start_line: Option<i64> = r.get(4)?;
+            let start_col: Option<i64> = r.get(5)?;
+            let end_line: Option<i64> = r.get(6)?;
+            let end_col: Option<i64> = r.get(7)?;
+            // edge_evidence stores line/col only; byte offsets are unknown
+            // here and stay 0 (the range is still editor-usable).
+            let range = match (start_line, end_line) {
+                (Some(sl), Some(el)) => Some(SourceRange {
+                    start_byte: 0,
+                    end_byte: 0,
+                    start_line: sl as u32,
+                    start_col: start_col.unwrap_or(1) as u32,
+                    end_line: el as u32,
+                    end_col: end_col.unwrap_or(1) as u32,
+                }),
+                _ => None,
+            };
+            Ok(EvidenceDto {
+                id: r.get(0)?,
+                edge_id: r.get(1)?,
+                origin: origin_from(&org),
+                file_id: r.get(3)?,
+                range,
+                detail: r.get(8)?,
+                source_hash: r.get(9)?,
+                observed_at: r.get(10)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -773,11 +1096,11 @@ mod tests {
         // Idempotent upsert: same ID, no duplicate.
         upsert_node(&conn, &node(ws, "TakeDamage", "Player.TakeDamage")).unwrap();
 
-        let hits = search_nodes(&conn, ws, "take", 10).unwrap();
+        let hits = search_nodes(&conn, ws, "take", &[], 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].node.name, "TakeDamage");
 
-        let exact = search_nodes(&conn, ws, "UpdateHealth", 10).unwrap();
+        let exact = search_nodes(&conn, ws, "UpdateHealth", &[], 10).unwrap();
         assert_eq!(exact[0].score, 1000);
     }
 
@@ -800,6 +1123,6 @@ mod tests {
         let got = get_node(&conn, &n.id).unwrap().unwrap();
         assert_eq!(got.lifecycle_state, FactState::Removed);
         // Not searchable anymore.
-        assert!(search_nodes(&conn, ws, "Old", 10).unwrap().is_empty());
+        assert!(search_nodes(&conn, ws, "Old", &[], 10).unwrap().is_empty());
     }
 }

@@ -1,11 +1,11 @@
-// Hand-maintained mirror of crates/fc-core/src/contract.rs — keep in sync. CONTRACT_VERSION = 1
+// Hand-maintained mirror of crates/fc-core/src/contract.rs — keep in sync. CONTRACT_VERSION = 2
 //
 // Rules (docs/architecture/data-model.md):
 // - Every DTO is `snake_case` on the wire and carries `contract_version`.
 // - Identity is a UUID string derived from a canonical key, never a path+line.
 // - Facts (source-derived) and assertions (semantic) keep separate status enums.
 
-export const CONTRACT_VERSION = 1;
+export const CONTRACT_VERSION = 2;
 
 /** Marker for DTOs that must embed the contract version. */
 export interface Versioned {
@@ -178,8 +178,79 @@ export interface NeighborhoodQuery extends Versioned {
 }
 
 // ---------------------------------------------------------------------------
+// Phase 3 navigation queries
+// ---------------------------------------------------------------------------
+
+export interface ListFilesQuery extends Versioned {
+  workspace_id: string;
+}
+
+export interface ChildrenQuery extends Versioned {
+  parent_id: string;
+  limit: number;
+}
+
+export interface NodeDetailQuery extends Versioned {
+  node_id: string;
+  /** Max incoming/outgoing edges per direction (graph size limit). */
+  limit: number;
+}
+
+export interface SourceSnippetQuery extends Versioned {
+  node_id: string;
+}
+
+// ---------------------------------------------------------------------------
 // Responses & events (core -> UI)
 // ---------------------------------------------------------------------------
+
+/** A file row for the project/file hierarchy panel. */
+export interface FileEntry {
+  id: string;
+  workspace_id: string;
+  /** Repo-relative normalized path (forward slashes). */
+  rel_path: string;
+  name: string;
+  language: string | null;
+  content_hash: string;
+  lifecycle_state: FactState;
+  /** Number of current symbol nodes declared in this file. */
+  symbol_count: number;
+  updated_at: string;
+}
+
+/** Full inspection payload for the node detail panel (Phase 3). */
+export interface NodeDetail {
+  node: NodeDto;
+  /** File the node is located in (None for workspace/module nodes). */
+  file: FileEntry | null;
+  /** Edges pointing at the node (callers, tests, …) with evidence. */
+  incoming: EdgeDto[];
+  /** Edges leaving the node (callees, contains, …) with evidence. */
+  outgoing: EdgeDto[];
+  /** True when either direction hit the limit. */
+  truncated: boolean;
+  /** Best-known source location for "open in editor". */
+  location: EditorTarget | null;
+}
+
+/** Where to open in an external editor. */
+export interface EditorTarget {
+  /** Absolute path validated to stay inside the workspace root. */
+  path: string;
+  line: number;
+}
+
+/** Transient source view — raw code is NEVER stored in the database. */
+export interface SourceSnippet {
+  node_id: string;
+  rel_path: string;
+  start_line: number;
+  end_line: number;
+  text: string;
+  /** True when the on-disk hash differs from the indexed hash (stale view). */
+  modified_since_index: boolean;
+}
 
 export interface WorkspaceInfo {
   workspace_id: string;

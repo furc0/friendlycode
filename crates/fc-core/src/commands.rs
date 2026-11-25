@@ -4,7 +4,9 @@
 
 use rusqlite::Connection;
 
-use crate::contract::{IndexEvent, Neighborhood, SearchHit, WorkspaceInfo};
+use crate::contract::{
+    EditorTarget, IndexEvent, Neighborhood, NodeDetail, SearchHit, SourceSnippet, WorkspaceInfo,
+};
 use crate::error::CoreError;
 use crate::ignore::IgnoreRules;
 use crate::index::{index_workspace, IndexReport};
@@ -51,108 +53,221 @@ pub fn search(
     conn: &Connection,
     workspace_id: &str,
     text: &str,
+    kinds: &[crate::contract::NodeKind],
     limit: u32,
 ) -> Result<Vec<SearchHit>, CoreError> {
-    storage::search_nodes(conn, workspace_id, text, limit)
+    storage::search_nodes(conn, workspace_id, text, kinds, limit)
 }
 
-/// 1-hop caller/callee neighborhood (bounded). Phase 3 deepens traversal.
+/// Bounded BFS caller/callee neighborhood up to `depth` hops (Phase 3).
+/// Edges carry evidence; `limit` caps total edges; removed nodes are skipped.
 pub fn neighborhood(
     conn: &Connection,
     node_id: &str,
+    depth: u32,
     limit: u32,
 ) -> Result<Neighborhood, CoreError> {
+    use std::collections::{HashMap, HashSet, VecDeque};
     let root = storage::get_node(conn, node_id)?
         .ok_or_else(|| CoreError::NotFound(node_id.to_string()))?;
-    let mut nodes = vec![root.clone()];
-    let mut edges = Vec::new();
-    let mut stmt = conn.prepare(
-        "SELECT e.id, e.source_id, e.target_id, e.edge_type, e.origin, e.fact_state,
-                e.verification, e.extractor_version, e.created_at, e.updated_at,
-                n.id, n.kind, n.canonical_key, n.name, n.qualified_name, n.workspace_id,
-                n.file_id, n.parent_id, n.language, n.signature, n.content_hash,
-                n.extractor_version, n.lifecycle_state, n.created_at, n.updated_at
-         FROM edges e
-         JOIN nodes n ON n.id = CASE WHEN e.source_id = ?1 THEN e.target_id ELSE e.source_id END
-         WHERE (e.source_id = ?1 OR e.target_id = ?1)
-           AND n.lifecycle_state != 'removed'
-         LIMIT ?2",
-    )?;
-    let lim = (limit.saturating_add(1)) as i64;
-    let mut rows = stmt.query_map(rusqlite::params![node_id, lim], |r| {
-        use crate::contract::{EdgeDto, FactState, VerificationState};
-        let et: String = r.get(3)?;
-        let org: String = r.get(4)?;
-        let fs: String = r.get(5)?;
-        let ver: Option<String> = r.get(6)?;
-        let edge = EdgeDto {
-            id: r.get(0)?,
-            source_id: r.get(1)?,
-            target_id: r.get(2)?,
-            edge_type: storage::edge_type_from_pub(&et),
-            origin: storage::origin_from_pub(&org),
-            fact_state: match fs.as_str() {
-                "stale" => FactState::Stale,
-                "unresolved" => FactState::Unresolved,
-                "removed" => FactState::Removed,
-                _ => FactState::Current,
-            },
-            verification: ver.as_deref().map(|v| match v {
-                "confirmed" => VerificationState::Confirmed,
-                "rejected" => VerificationState::Rejected,
-                "superseded" => VerificationState::Superseded,
-                _ => VerificationState::Proposed,
-            }),
-            extractor_version: r.get(7)?,
-            evidence: Vec::new(),
-            created_at: r.get(8)?,
-            updated_at: r.get(9)?,
-        };
-        let kind_s: String = r.get(11)?;
-        let state_s: String = r.get(22)?;
-        let node = crate::contract::NodeDto {
-            id: r.get(10)?,
-            kind: storage::kind_from_pub(&kind_s),
-            canonical_key: r.get(12)?,
-            name: r.get(13)?,
-            qualified_name: r.get(14)?,
-            workspace_id: r.get(15)?,
-            file_id: r.get(16)?,
-            parent_id: r.get(17)?,
-            language: r.get(18)?,
-            signature: r.get(19)?,
-            content_hash: r.get(20)?,
-            extractor_version: r.get(21)?,
-            lifecycle_state: match state_s.as_str() {
-                "stale" => FactState::Stale,
-                "unresolved" => FactState::Unresolved,
-                "removed" => FactState::Removed,
-                _ => FactState::Current,
-            },
-            source_range: None,
-            created_at: r.get(23)?,
-            updated_at: r.get(24)?,
-        };
-        Ok((edge, node))
-    })?;
+    let mut nodes: HashMap<String, crate::contract::NodeDto> = HashMap::new();
+    nodes.insert(root.id.clone(), root.clone());
+    let mut edges: HashMap<String, crate::contract::EdgeDto> = HashMap::new();
     let mut truncated = false;
-    let mut count = 0u32;
-    while let Some(row) = rows.next() {
-        let (edge, node) = row?;
-        if count >= limit {
-            truncated = true;
+    let mut visited: HashSet<String> = HashSet::new();
+    visited.insert(node_id.to_string());
+    let mut frontier: VecDeque<String> = VecDeque::new();
+    frontier.push_back(node_id.to_string());
+    let max_depth = depth.max(1);
+    for _ in 0..max_depth {
+        if frontier.is_empty() {
             break;
         }
-        count += 1;
-        if !nodes.iter().any(|n| n.id == node.id) {
-            nodes.push(node);
+        let mut next: VecDeque<String> = VecDeque::new();
+        while let Some(id) = frontier.pop_front() {
+            for dir in [storage::EdgeDirection::Incoming, storage::EdgeDirection::Outgoing] {
+                let (mut dir_edges, dir_trunc) =
+                    storage::edges_of(conn, &id, dir, limit.saturating_add(1))?;
+                if dir_trunc {
+                    truncated = true;
+                    if dir_edges.len() > limit as usize {
+                        dir_edges.truncate(limit as usize);
+                    }
+                }
+                for edge in dir_edges {
+                    if edges.contains_key(&edge.id) {
+                        continue;
+                    }
+                    if edges.len() as u32 >= limit {
+                        truncated = true;
+                        break;
+                    }
+                    for endpoint in [edge.source_id.clone(), edge.target_id.clone()] {
+                        if visited.insert(endpoint.clone()) {
+                            if let Some(n) = storage::get_node(conn, &endpoint)? {
+                                if n.lifecycle_state != crate::contract::FactState::Removed {
+                                    nodes.insert(n.id.clone(), n);
+                                    next.push_back(endpoint.clone());
+                                }
+                            }
+                        }
+                    }
+                    edges.insert(edge.id.clone(), edge);
+                }
+            }
         }
-        edges.push(edge);
+        frontier = next;
     }
+    let mut node_list: Vec<_> = nodes.into_values().collect();
+    node_list.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut edge_list: Vec<_> = edges.into_values().collect();
+    edge_list.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(Neighborhood {
         root_id: root.id,
-        nodes,
-        edges,
+        nodes: node_list,
+        edges: edge_list,
         truncated,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3 navigation commands
+// ---------------------------------------------------------------------------
+
+/// File rows for the hierarchy panel (tombstones included, sorted by path).
+pub fn list_files(
+    conn: &Connection,
+    workspace_id: &str,
+) -> Result<Vec<crate::contract::FileEntry>, CoreError> {
+    storage::list_files(conn, workspace_id)
+}
+
+/// Direct children of a node (file -> symbols, module -> items).
+pub fn list_children(
+    conn: &Connection,
+    parent_id: &str,
+    limit: u32,
+) -> Result<(Vec<crate::contract::NodeDto>, bool), CoreError> {
+    storage::list_children(conn, parent_id, limit)
+}
+
+/// Full detail payload for the inspection panel: node, its file, bounded
+/// incoming/outgoing edges with evidence, and a safe editor location.
+/// `path` is the workspace root on disk (used to build/validate EditorTarget).
+pub fn get_node_detail(
+    conn: &Connection,
+    path: &str,
+    node_id: &str,
+    limit: u32,
+) -> Result<NodeDetail, CoreError> {
+    let node = storage::get_node(conn, node_id)?.ok_or_else(|| CoreError::NotFound(node_id.to_string()))?;
+
+    let file = match node.file_id.as_deref() {
+        Some(fid) => storage::get_file(conn, fid)?,
+        None => None,
+    };
+
+    let (incoming, t_in) = storage::edges_of(conn, node_id, storage::EdgeDirection::Incoming, limit)?;
+    let (outgoing, t_out) = storage::edges_of(conn, node_id, storage::EdgeDirection::Outgoing, limit)?;
+
+    // Editor location: only when the file exists on disk and its canonical
+    // path provably stays inside the workspace root (defense in depth against
+    // a tampered rel_path in the DB).
+    let mut location = None;
+    if let (Some(f), Some(range)) = (file.as_ref(), node.source_range.as_ref()) {
+        if let Ok(root) = WorkspaceRoot::open(path) {
+            if let Ok(abs) = root.resolve_checked(&f.rel_path) {
+                if abs.is_file() {
+                    let canon = crate::workspace::canonical_inside(&root, &abs);
+                    if let Some(c) = canon {
+                        location = Some(EditorTarget {
+                            path: c.display().to_string(),
+                            line: range.start_line,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(NodeDetail {
+        node,
+        file,
+        incoming,
+        outgoing,
+        truncated: t_in || t_out,
+        location,
+    })
+}
+
+/// Max lines returned by get_source_snippet (UI panel bound).
+pub const MAX_SNIPPET_LINES: usize = 200;
+/// Marker appended when a snippet was cut at MAX_SNIPPET_LINES.
+pub const SNIPPET_TRUNCATION_MARKER: &str = "… [truncated]";
+
+/// Read a node's source lines from disk (read-only). Raw code is never
+/// stored in the DB (data-model.md invariant); `modified_since_index` warns
+/// when the on-disk hash no longer matches the indexed one.
+pub fn get_source_snippet(
+    conn: &Connection,
+    path: &str,
+    node_id: &str,
+) -> Result<SourceSnippet, CoreError> {
+    let node = storage::get_node(conn, node_id)?.ok_or_else(|| CoreError::NotFound(node_id.to_string()))?;
+    let file_id = node
+        .file_id
+        .as_deref()
+        .ok_or_else(|| CoreError::NotFound(format!("{node_id} has no file")))?;
+    let file = storage::get_file(conn, file_id)?.ok_or_else(|| CoreError::NotFound(file_id.to_string()))?;
+    let range = node
+        .source_range
+        .as_ref()
+        .ok_or_else(|| CoreError::NotFound(format!("{node_id} has no indexed location")))?;
+
+    let root = WorkspaceRoot::open(path)?;
+    // resolve_checked rejects ../, absolute paths and symlink escapes.
+    let abs = root.resolve_checked(&file.rel_path)?;
+    if crate::workspace::canonical_inside(&root, &abs).is_none() {
+        return Err(CoreError::PathOutsideWorkspace { path: file.rel_path.clone() });
+    }
+    let bytes = std::fs::read(&abs)
+        .map_err(|_| CoreError::PermissionDenied { path: file.rel_path.clone() })?;
+
+    let indexed_hash = file.content_hash.clone();
+    let disk_hash = crate::hash::content_hash(&bytes);
+    let modified_since_index = !indexed_hash.is_empty() && disk_hash != indexed_hash;
+
+    let source = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = source.split('\n').collect();
+    let start = range.start_line.max(1) as usize;
+    let want_end = (range.end_line.max(range.start_line)).max(1) as usize;
+    // The file may have shrunk on disk since indexing (stale view): never
+    // slice out of bounds — return an empty, flagged-as-modified snippet.
+    if start > lines.len() {
+        return Ok(SourceSnippet {
+            node_id: node.id,
+            rel_path: file.rel_path,
+            start_line: start as u32,
+            end_line: start as u32,
+            text: String::new(),
+            modified_since_index,
+        });
+    }
+    let end = want_end.min(lines.len()).max(start);
+    let cut = end - start + 1 > MAX_SNIPPET_LINES;
+    let shown_end = if cut { start + MAX_SNIPPET_LINES - 1 } else { end };
+    let mut text = lines[start - 1..shown_end].join("\n");
+    if cut {
+        text.push('\n');
+        text.push_str(SNIPPET_TRUNCATION_MARKER);
+    }
+
+    Ok(SourceSnippet {
+        node_id: node.id,
+        rel_path: file.rel_path,
+        start_line: start as u32,
+        end_line: shown_end as u32,
+        text,
+        modified_since_index,
     })
 }

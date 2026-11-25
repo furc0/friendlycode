@@ -247,6 +247,118 @@ impl Versioned for NeighborhoodQuery {
 }
 
 // ---------------------------------------------------------------------------
+// Phase 3 navigation queries
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListFilesQuery {
+    pub contract_version: u32,
+    pub workspace_id: String,
+}
+
+impl Versioned for ListFilesQuery {
+    fn version(&self) -> u32 {
+        self.contract_version
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildrenQuery {
+    pub contract_version: u32,
+    pub parent_id: String,
+    pub limit: u32,
+}
+
+impl Versioned for ChildrenQuery {
+    fn version(&self) -> u32 {
+        self.contract_version
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeDetailQuery {
+    pub contract_version: u32,
+    pub node_id: String,
+    /// Max incoming/outgoing edges per direction (graph size limit).
+    pub limit: u32,
+}
+
+impl Versioned for NodeDetailQuery {
+    fn version(&self) -> u32 {
+        self.contract_version
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSnippetQuery {
+    pub contract_version: u32,
+    pub node_id: String,
+}
+
+impl Versioned for SourceSnippetQuery {
+    fn version(&self) -> u32 {
+        self.contract_version
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Responses & events (core -> UI)
+// ---------------------------------------------------------------------------
+
+/// A file row for the project/file hierarchy panel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub id: String,
+    pub workspace_id: String,
+    /// Repo-relative normalized path (forward slashes).
+    pub rel_path: String,
+    pub name: String,
+    pub language: Option<String>,
+    pub content_hash: String,
+    pub lifecycle_state: FactState,
+    /// Number of current symbol nodes declared in this file.
+    pub symbol_count: u64,
+    pub updated_at: String,
+}
+
+/// Full inspection payload for the node detail panel (Phase 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeDetail {
+    pub node: NodeDto,
+    /// File the node is located in (None for workspace/module nodes).
+    pub file: Option<FileEntry>,
+    /// Edges pointing at the node (callers, tests, …) with evidence.
+    pub incoming: Vec<EdgeDto>,
+    /// Edges leaving the node (callees, contains, …) with evidence.
+    pub outgoing: Vec<EdgeDto>,
+    /// True when either direction hit the limit.
+    pub truncated: bool,
+    /// Best-known source location for "open in editor".
+    pub location: Option<EditorTarget>,
+}
+
+/// Where to open in an external editor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorTarget {
+    /// Absolute path validated to stay inside the workspace root.
+    pub path: String,
+    pub line: u32,
+}
+
+/// Transient source view — raw code is NEVER stored in the database
+/// (data-model.md invariant); it is read from disk on demand.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSnippet {
+    pub node_id: String,
+    pub rel_path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub text: String,
+    /// True when the on-disk hash differs from the indexed hash (stale view).
+    pub modified_since_index: bool,
+}
+
+// ---------------------------------------------------------------------------
 // Responses & events (core -> UI)
 // ---------------------------------------------------------------------------
 
@@ -313,9 +425,47 @@ mod tests {
     fn dto_roundtrips_snake_case() {
         let q = OpenWorkspace::new("C:/game");
         let json = serde_json::to_string(&q).unwrap();
-        assert!(json.contains("\"contract_version\":1"));
+        assert!(json.contains("\"contract_version\":2"));
         let back: OpenWorkspace = serde_json::from_str(&json).unwrap();
         assert_eq!(q, back);
+    }
+
+    #[test]
+    fn phase3_dtos_roundtrip_snake_case() {
+        let detail = NodeDetail {
+            node: NodeDto {
+                id: "n1".into(),
+                kind: NodeKind::Function,
+                canonical_key: "function:src/lib.rs:run".into(),
+                name: "run".into(),
+                qualified_name: "run".into(),
+                workspace_id: "w1".into(),
+                file_id: Some("f1".into()),
+                parent_id: None,
+                language: Some("rust".into()),
+                source_range: None,
+                signature: None,
+                content_hash: None,
+                extractor_version: None,
+                lifecycle_state: FactState::Current,
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            },
+            file: None,
+            incoming: Vec::new(),
+            outgoing: Vec::new(),
+            truncated: false,
+            location: Some(EditorTarget { path: "C:/game/src/lib.rs".into(), line: 10 }),
+        };
+        let json = serde_json::to_string(&detail).unwrap();
+        assert!(json.contains("\"qualified_name\""));
+        assert!(json.contains("\"lifecycle_state\":\"current\""));
+        let back: NodeDetail = serde_json::from_str(&json).unwrap();
+        assert_eq!(detail, back);
+
+        let q: ListFilesQuery =
+            serde_json::from_str("{\"contract_version\":2,\"workspace_id\":\"w1\"}").unwrap();
+        assert_eq!(q.version(), 2);
     }
 
     #[test]

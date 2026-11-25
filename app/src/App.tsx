@@ -3,6 +3,7 @@ import {
   CONTRACT_VERSION,
   type EdgeDto,
   type IndexEvent,
+  type Neighborhood,
   type NeighborhoodQuery,
   type NodeDto,
   type OpenWorkspace,
@@ -18,9 +19,16 @@ const WORKSPACE_PATH = "C:/mock/game";
 
 export default function App() {
   const [workspace, setWorkspace] = useState<WorkspaceInfo | null>(null);
+  // "full" = whole mock graph until the first selection; "neighborhood" =
+  // accumulated neighborhoods of everything selected since the last reset.
+  const modeRef = useRef<"full" | "neighborhood">("full");
+  const nbReqRef = useRef(0);
   const [nodes, setNodes] = useState<NodeDto[]>([]);
   const [edges, setEdges] = useState<EdgeDto[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [rootId, setRootId] = useState<string | null>(null);
+  const [neighborhoodBusy, setNeighborhoodBusy] = useState(false);
+  const [neighborhoodError, setNeighborhoodError] = useState<string | null>(null);
   const [events, setEvents] = useState<TimedEvent[]>([]);
   const timers = useRef<number[]>([]);
 
@@ -48,8 +56,8 @@ export default function App() {
       });
       if (cancelled) return;
 
-      // Seed the map from the mock graph (real shell will answer
-      // get_neighborhood per selection instead).
+      // Start screen: show the whole mock graph until the first selection —
+      // an empty canvas gives no clue what to search for.
       setNodes(MOCK_NODES);
       setEdges(MOCK_EDGES);
 
@@ -94,25 +102,76 @@ export default function App() {
     };
   }, [pushEvent]);
 
-  const selectNode = useCallback(
-    (id: string) => {
-      setSelectedId(id);
-      // Ask the backend for the neighborhood (mock answers locally).
-      const req: NeighborhoodQuery = {
-        contract_version: CONTRACT_VERSION,
-        node_id: id,
-        depth: 2,
-        edge_types: [],
-        limit: 100,
-      };
-      void invoke<unknown>("get_neighborhood", { query: req }).catch(() => {
-        /* selection highlight works regardless */
+  const selectNode = useCallback((id: string) => {
+    setSelectedId(id);
+    setNeighborhoodBusy(true);
+    setNeighborhoodError(null);
+    const wasFull = modeRef.current === "full";
+    modeRef.current = "neighborhood";
+    // Guard against out-of-order responses: only the latest request may
+    // update the graph (fast selection changes used to race here).
+    const reqId = ++nbReqRef.current;
+    const req: NeighborhoodQuery = {
+      contract_version: CONTRACT_VERSION,
+      node_id: id,
+      depth: 2,
+      edge_types: [],
+      limit: 100,
+    };
+    void invoke<Neighborhood>("get_neighborhood", { query: req })
+      .then((nb) => {
+        if (reqId !== nbReqRef.current) return;
+        // First selection switches the map from the full graph to the
+        // neighborhood view; later selections accumulate on top of it.
+        setNodes((prev) => {
+          const base = wasFull ? [] : prev;
+          const byId = new Map(base.map((n) => [n.id, n]));
+          for (const n of nb.nodes) byId.set(n.id, n);
+          return [...byId.values()];
+        });
+        setEdges((prev) => {
+          const base = wasFull ? [] : prev;
+          const byId = new Map(base.map((e) => [e.id, e]));
+          for (const e of nb.edges) byId.set(e.id, e);
+          return [...byId.values()];
+        });
+        setRootId(nb.root_id);
+      })
+      .catch((err: unknown) => {
+        if (reqId !== nbReqRef.current) return;
+        setNeighborhoodError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (reqId === nbReqRef.current) setNeighborhoodBusy(false);
       });
-    },
-    [],
-  );
+  }, []);
 
-  const selected = nodes.find((n) => n.id === selectedId) ?? null;
+  const resetGraph = useCallback(() => {
+    setSelectedId(null);
+    setRootId(null);
+    setNeighborhoodError(null);
+    modeRef.current = "full";
+    setNodes(MOCK_NODES);
+    setEdges(MOCK_EDGES);
+  }, []);
+
+  // Keyboard shortcut: R resets the graph (when not typing in an input).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && /^(input|textarea|select)$/i.test(target.tagName)) return;
+      if (
+        (e.key === "r" || e.key === "R" || e.key === "к" || e.key === "К") &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey
+      ) {
+        resetGraph();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [resetGraph]);
 
   return (
     <div className="app">
@@ -125,22 +184,28 @@ export default function App() {
       </header>
       <div className="layout">
         <LeftPanel
+          workspaceId={workspace?.workspace_id ?? null}
           onSelect={(node: NodeDto) => selectNode(node.id)}
         />
         <CenterMap
           nodes={nodes}
           edges={edges}
           selectedId={selectedId}
+          rootId={rootId}
+          loading={neighborhoodBusy}
           onSelect={selectNode}
+          onReset={resetGraph}
         />
         <RightPanel
-          node={selected}
+          selectedId={selectedId}
           nodes={nodes}
-          edges={edges}
           onSelect={selectNode}
         />
         <BottomPanel events={events} />
       </div>
+      {neighborhoodError && (
+        <div className="error app-error">get_neighborhood failed: {neighborhoodError}</div>
+      )}
     </div>
   );
 }

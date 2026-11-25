@@ -1,12 +1,16 @@
 import { useMemo } from "react";
-import type { EdgeDto, NodeDto, NodeKind } from "../types/contract";
-// (NodeDto used for props; EdgeDto for edges)
+import type { EdgeDto, EdgeType, NodeDto, NodeKind } from "../types/contract";
 
 interface Props {
   nodes: NodeDto[];
   edges: EdgeDto[];
   selectedId: string | null;
+  /** Root of the current neighborhood (drawn at the center, ring = its neighbors). */
+  rootId: string | null;
+  /** True while the neighborhood request for the selection is in flight. */
+  loading?: boolean;
   onSelect: (id: string) => void;
+  onReset: () => void;
 }
 
 const W = 900;
@@ -28,24 +32,70 @@ const KIND_COLORS: Partial<Record<NodeKind, string>> = {
 
 const DEFAULT_COLOR = "#58a6ff";
 
-export function CenterMap({ nodes, edges, selectedId, onSelect }: Props) {
-  // Nodes on a circle, stable order by id so the layout doesn't jump.
+/** Edge colors by type (minimum: CALLS, TESTS, DEFINES). */
+const EDGE_COLORS: Partial<Record<EdgeType, string>> = {
+  CALLS: "#58a6ff",
+  TESTS: "#3fb950",
+  DEFINES: "#6e7681",
+};
+const DEFAULT_EDGE_COLOR = "#f0883e";
+
+const LEGEND: { label: string; color: string; dashed?: boolean }[] = [
+  { label: "CALLS", color: EDGE_COLORS.CALLS! },
+  { label: "TESTS", color: EDGE_COLORS.TESTS!, dashed: true },
+  { label: "DEFINES", color: EDGE_COLORS.DEFINES! },
+  { label: "other", color: DEFAULT_EDGE_COLOR },
+];
+
+export function CenterMap({
+  nodes,
+  edges,
+  selectedId,
+  rootId,
+  loading,
+  onSelect,
+  onReset,
+}: Props) {
+  // Root of the neighborhood sits at the center; everything else stays on a
+  // stable ring sorted by id so the layout doesn't jump between selections.
   const positions = useMemo(() => {
-    const sorted = [...nodes].sort((a, b) => a.id.localeCompare(b.id));
     const map = new Map<string, { x: number; y: number }>();
-    const n = Math.max(sorted.length, 1);
-    sorted.forEach((node, i) => {
+    const ring = nodes
+      .filter((n) => n.id !== rootId)
+      .sort((a, b) => a.id.localeCompare(b.id));
+    const n = Math.max(ring.length, 1);
+    ring.forEach((node, i) => {
       const angle = (2 * Math.PI * i) / n - Math.PI / 2;
       map.set(node.id, {
         x: CX + RADIUS * Math.cos(angle),
         y: CY + RADIUS * Math.sin(angle),
       });
     });
-    return { map, ordered: sorted };
-  }, [nodes]);
+    if (rootId && nodes.some((x) => x.id === rootId)) {
+      map.set(rootId, { x: CX, y: CY });
+    }
+    return { map, ordered: nodes };
+  }, [nodes, rootId]);
 
   return (
     <div className="panel center-map" aria-label="Graph map">
+      <div className="map-toolbar">
+        <button
+          className="btn"
+          onClick={onReset}
+          title="Reset graph (R)"
+          disabled={nodes.length === 0}
+        >
+          Reset graph
+        </button>
+        {rootId && (
+          <span className="map-root mono">
+            neighborhood of{" "}
+            {nodes.find((x) => x.id === rootId)?.qualified_name ?? rootId}
+          </span>
+        )}
+        {loading && <span className="hint">loading neighborhood…</span>}
+      </div>
       <svg
         viewBox={`0 0 ${W} ${H}`}
         width="100%"
@@ -73,6 +123,7 @@ export function CenterMap({ nodes, edges, selectedId, onSelect }: Props) {
           if (!a || !b) return null;
           const touches =
             edge.source_id === selectedId || edge.target_id === selectedId;
+          const color = EDGE_COLORS[edge.edge_type] ?? DEFAULT_EDGE_COLOR;
           // Shorten the line so the arrowhead lands at the circle border.
           const dx = b.x - a.x;
           const dy = b.y - a.y;
@@ -87,8 +138,9 @@ export function CenterMap({ nodes, edges, selectedId, onSelect }: Props) {
                 y1={a.y}
                 x2={x2}
                 y2={y2}
-                stroke={touches ? "#58a6ff" : "#33404f"}
-                strokeWidth={touches ? 2 : 1.2}
+                stroke={color}
+                strokeOpacity={touches ? 1 : 0.55}
+                strokeWidth={touches ? 2.2 : 1.2}
                 strokeDasharray={edge.edge_type === "TESTS" ? "5 4" : undefined}
                 markerEnd="url(#arrow)"
               />
@@ -108,7 +160,9 @@ export function CenterMap({ nodes, edges, selectedId, onSelect }: Props) {
           const p = positions.map.get(node.id);
           if (!p) return null;
           const selected = node.id === selectedId;
+          const isRoot = node.id === rootId;
           const color = KIND_COLORS[node.kind] ?? DEFAULT_COLOR;
+          const r = isRoot ? 17 : 13;
           return (
             <g
               key={node.id}
@@ -117,26 +171,68 @@ export function CenterMap({ nodes, edges, selectedId, onSelect }: Props) {
               role="button"
               aria-label={node.qualified_name}
             >
-              {selected && (
-                <circle cx={p.x} cy={p.y} r={20} fill="none" stroke="#58a6ff" strokeWidth={2} />
+              {(selected || isRoot) && (
+                <circle
+                  cx={p.x}
+                  cy={p.y}
+                  r={r + 7}
+                  fill="none"
+                  stroke={isRoot ? "#f0883e" : "#58a6ff"}
+                  strokeWidth={2}
+                  strokeDasharray={isRoot && !selected ? "3 3" : undefined}
+                />
               )}
               <circle
                 cx={p.x}
                 cy={p.y}
-                r={13}
+                r={r}
                 fill={color}
-                fillOpacity={selected ? 1 : 0.75}
+                fillOpacity={selected || isRoot ? 1 : 0.75}
                 stroke="#0e1116"
                 strokeWidth={2}
               />
-              <text x={p.x} y={p.y + 30} textAnchor="middle" className="node-label">
+              <text x={p.x} y={p.y + r + 17} textAnchor="middle" className="node-label">
                 {node.name}
               </text>
             </g>
           );
         })}
+
+        {/* Legend */}
+        <g transform={`translate(14 ${H - 16 - LEGEND.length * 18})`}>
+          <rect
+            x={-6}
+            y={-14}
+            width={110}
+            height={LEGEND.length * 18 + 10}
+            rx={6}
+            fill="#161b22"
+            fillOpacity={0.85}
+            stroke="#21262d"
+          />
+          {LEGEND.map((l, i) => (
+            <g key={l.label} transform={`translate(0 ${i * 18})`}>
+              <line
+                x1={0}
+                y1={-4}
+                x2={26}
+                y2={-4}
+                stroke={l.color}
+                strokeWidth={2}
+                strokeDasharray={l.dashed ? "5 4" : undefined}
+              />
+              <text x={32} y={0} className="edge-label" fontSize={10}>
+                {l.label}
+              </text>
+            </g>
+          ))}
+        </g>
       </svg>
-      {nodes.length === 0 && <div className="hint map-hint">no graph yet</div>}
+      {nodes.length === 0 && (
+        <div className="hint map-hint">
+          select a node in Search or Files to explore its neighborhood
+        </div>
+      )}
     </div>
   );
 }

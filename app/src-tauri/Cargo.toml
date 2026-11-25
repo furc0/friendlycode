@@ -1,0 +1,26 @@
+[package]
+name = "friendly-code-shell"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "FriendlyCode desktop shell: Tauri 2 bindings over fc-core commands"
+
+# Own workspace root so the repo-root workspace (d:/AICODINGMAP/Cargo.toml,
+# members = crates/fc-core) does not try to adopt this crate; fc-core is
+# consumed as a plain path dependency and still resolves its own workspace.
+[workspace]
+
+[lib]
+name = "friendly_code_shell"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Same version/features as fc-core (bundled) so sqlite compiles exactly once.
+rusqlite = { version = "0.32", features = ["bundled"] }
+fc-core = { path = "../../crates/fc-core" }

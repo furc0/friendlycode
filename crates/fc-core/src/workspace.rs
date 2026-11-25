@@ -75,6 +75,38 @@ impl WorkspaceRoot {
     }
 }
 
+/// Canonicalize `p` and return it only when it provably stays inside the
+/// workspace root. For paths that do not exist yet, the nearest existing
+/// ancestor is canonicalized and the remainder re-joined (no symlink can
+/// hide below it without being caught).
+pub fn canonical_inside(root: &WorkspaceRoot, p: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = p.canonicalize() {
+        return if canon.starts_with(&root.root) { Some(canon) } else { None };
+    }
+    // Non-existing target: walk up to the nearest existing ancestor.
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = p.to_path_buf();
+    loop {
+        match cur.canonicalize() {
+            Ok(canon) => {
+                if !canon.starts_with(&root.root) {
+                    return None;
+                }
+                let mut out = canon;
+                for name in tail.iter().rev() {
+                    out.push(name);
+                }
+                return Some(out);
+            }
+            Err(_) => {
+                let name = cur.file_name()?.to_os_string();
+                tail.push(name);
+                cur = cur.parent()?.to_path_buf();
+            }
+        }
+    }
+}
+
 fn canonical_key(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/").to_lowercase();
     s.trim_end_matches('/').to_string()

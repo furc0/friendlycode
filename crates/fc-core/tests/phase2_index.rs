@@ -178,7 +178,7 @@ fn phase2_full_index_produces_stable_graph() {
 
     // Neighborhood query works from a symbol.
     let pid = node_id_by_qual(&conn, &ws, "Player::take_damage");
-    let nb = commands::neighborhood(&conn, &pid, 20).unwrap();
+    let nb = commands::neighborhood(&conn, &pid, 1, 20).unwrap();
     assert_eq!(nb.root_id, pid);
     assert!(nb.edges.len() >= 3, "callers+test visible: {:?}", nb.edges.len());
 }

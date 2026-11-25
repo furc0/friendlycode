@@ -5,14 +5,22 @@
 
 import {
   CONTRACT_VERSION,
+  type ChildrenQuery,
   type EdgeDto,
   type EdgeType,
+  type EvidenceDto,
+  type FileEntry,
+  type ListFilesQuery,
   type Neighborhood,
   type NeighborhoodQuery,
+  type NodeDetail,
+  type NodeDetailQuery,
   type NodeDto,
   type NodeKind,
   type SearchHit,
   type SearchQuery,
+  type SourceSnippet,
+  type SourceSnippetQuery,
   type WorkspaceInfo,
 } from "../types/contract";
 
@@ -139,6 +147,16 @@ const FILE_TEST = node(
   "tests/test_player_death.rs",
   { language: "rust" },
 );
+// A tombstoned file (indexed earlier, deleted on disk) so the Files tree
+// can demonstrate the removed/gray state.
+const FILE_OLD_INPUT = node(
+  "file-old-input",
+  "file",
+  "old_input.rs",
+  "src/old_input.rs",
+  { language: "rust" },
+);
+FILE_OLD_INPUT.lifecycle_state = "removed";
 
 // Symbol nodes
 const PLAYER = node("sym-player", "class", "Player", "Player", {
@@ -242,6 +260,7 @@ export const MOCK_NODES: NodeDto[] = [
   FILE_HEALTH,
   FILE_BOSS,
   FILE_TEST,
+  FILE_OLD_INPUT,
   PLAYER,
   PLAYER_TAKE_DAMAGE,
   HEALTH_COMPONENT,
@@ -338,6 +357,183 @@ function mockGetNeighborhood(query: NeighborhoodQuery): Neighborhood {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Phase 3 handlers: files / children / node detail / source snippet
+// ---------------------------------------------------------------------------
+
+const MOCK_ROOT = "C:/mock/game";
+
+/** Nodes whose on-disk content differs from the indexed hash (stale view). */
+const MODIFIED_SINCE_INDEX = new Set(["sym-combat-resolve-hit"]);
+
+function nodeById(id: string): NodeDto | undefined {
+  return MOCK_NODES.find((n) => n.id === id);
+}
+
+function toFileEntry(n: NodeDto): FileEntry {
+  const symbolCount = MOCK_EDGES.filter(
+    (e) => e.edge_type === "DEFINES" && e.source_id === n.id,
+  ).length;
+  return {
+    id: n.id,
+    workspace_id: n.workspace_id,
+    rel_path: n.qualified_name,
+    name: n.name,
+    language: n.language,
+    content_hash: "mock",
+    lifecycle_state: n.lifecycle_state,
+    symbol_count: symbolCount,
+    updated_at: n.updated_at,
+  };
+}
+
+function mockListFiles(_query: ListFilesQuery): FileEntry[] {
+  return MOCK_NODES.filter((n) => n.kind === "file")
+    .map(toFileEntry)
+    .sort((a, b) => a.rel_path.localeCompare(b.rel_path));
+}
+
+function mockListChildren(
+  query: ChildrenQuery,
+): { nodes: NodeDto[]; truncated: boolean } {
+  const limit = query.limit > 0 ? query.limit : 100;
+  const all = MOCK_NODES.filter((n) => n.parent_id === query.parent_id);
+  return { nodes: all.slice(0, limit), truncated: all.length > limit };
+}
+
+/** Synthesize plausible parser evidence for an edge from its source node. */
+function evidenceFor(e: EdgeDto): EvidenceDto[] {
+  const src = nodeById(e.source_id);
+  const file = src?.file_id ? nodeById(src.file_id) : undefined;
+  const srcRange = src?.source_range ?? range(1, 2);
+  const where = file
+    ? `${file.qualified_name}:${srcRange.start_line}`
+    : "unknown location";
+  return [
+    {
+      id: `ev-${e.id}`,
+      edge_id: e.id,
+      origin: e.origin,
+      file_id: src?.file_id ?? null,
+      range: srcRange,
+      detail: `${e.edge_type} recorded at ${where}`,
+      source_hash: "mock",
+      observed_at: NOW,
+    },
+  ];
+}
+
+function mockGetNodeDetail(query: NodeDetailQuery): NodeDetail {
+  const node = nodeById(query.node_id);
+  if (!node) throw new Error(`mock mode: no node "${query.node_id}"`);
+  const limit = query.limit > 0 ? query.limit : 20;
+  const inAll = MOCK_EDGES.filter((e) => e.target_id === node.id);
+  const outAll = MOCK_EDGES.filter((e) => e.source_id === node.id);
+  const withEvidence = (e: EdgeDto): EdgeDto => ({
+    ...e,
+    evidence: evidenceFor(e),
+  });
+  const fileNode = node.file_id ? nodeById(node.file_id) : undefined;
+  const file = fileNode && fileNode.kind === "file" ? toFileEntry(fileNode) : null;
+  return {
+    node,
+    file,
+    incoming: inAll.slice(0, limit).map(withEvidence),
+    outgoing: outAll.slice(0, limit).map(withEvidence),
+    truncated: inAll.length > limit || outAll.length > limit,
+    location:
+      file && node.source_range
+        ? { path: `${MOCK_ROOT}/${file.rel_path}`, line: node.source_range.start_line }
+        : null,
+  };
+}
+
+function toSnake(name: string): string {
+  return name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+}
+
+/** Generate a plausible Rust snippet matching the node's signature/range. */
+function snippetFor(n: NodeDto): string {
+  const span = n.source_range
+    ? Math.max(n.source_range.end_line - n.source_range.start_line + 1, 5)
+    : 8;
+  const callees = MOCK_EDGES.filter(
+    (e) => e.source_id === n.id && e.edge_type === "CALLS",
+  )
+    .map((e) => nodeById(e.target_id)?.name)
+    .filter((x): x is string => Boolean(x));
+  const lines: string[] = [];
+  switch (n.kind) {
+    case "method":
+    case "function": {
+      lines.push(`${n.signature ?? `fn ${toSnake(n.name)}()`} {`);
+      lines.push("    let mut state = self.state.lock().unwrap();");
+      for (const callee of callees) {
+        lines.push(`    self.engine.dispatch(&mut state, ${toSnake(callee)}());`);
+      }
+      lines.push("    state.dirty = true;");
+      break;
+    }
+    case "test": {
+      lines.push("#[test]");
+      lines.push(`fn ${toSnake(n.name)}() {`);
+      lines.push("    let mut subject = Subject::default();");
+      lines.push("    subject.apply_default_setup();");
+      lines.push("    assert!(subject.is_in_expected_state());");
+      break;
+    }
+    case "class":
+    case "trait":
+    case "enum": {
+      lines.push("#[derive(Debug, Default)]");
+      lines.push(`pub struct ${n.name} {`);
+      lines.push("    pub hp: f32,");
+      lines.push("    pub speed: f32,");
+      lines.push("    pub state: EntityState,");
+      break;
+    }
+    case "file": {
+      lines.push("use crate::engine::{Entity, EntityState};");
+      lines.push("");
+      lines.push(`//! ${n.name} — module entry point.`);
+      break;
+    }
+    default: {
+      lines.push(`// ${n.qualified_name}`);
+      lines.push("// generated mock source");
+      break;
+    }
+  }
+  // Pad up to the indexed span, then close the block so the line count
+  // matches [start_line .. end_line] exactly.
+  const target = n.kind === "file" ? span : span - 1;
+  while (lines.length < target) lines.push("    // …");
+  if (n.kind !== "file") lines.push("}");
+  return lines.join("\n") + "\n";
+}
+
+function mockGetSourceSnippet(query: SourceSnippetQuery): SourceSnippet {
+  const node = nodeById(query.node_id);
+  if (!node) throw new Error(`mock mode: no node "${query.node_id}"`);
+  const fileNode = node.file_id ? nodeById(node.file_id) : undefined;
+  const relPath =
+    fileNode?.kind === "file"
+      ? fileNode.qualified_name
+      : node.kind === "file"
+        ? node.qualified_name
+        : "src/unknown.rs";
+  const start = node.source_range?.start_line ?? 1;
+  const end = node.source_range?.end_line ?? start + 7;
+  return {
+    node_id: node.id,
+    rel_path: relPath,
+    start_line: start,
+    end_line: end,
+    text: snippetFor(node),
+    modified_since_index: MODIFIED_SINCE_INDEX.has(node.id),
+  };
+}
+
 async function mockInvoke(
   cmd: string,
   args?: Record<string, unknown>,
@@ -368,6 +564,36 @@ async function mockInvoke(
         limit: typeof q?.limit === "number" ? q.limit : 100,
       };
       return mockGetNeighborhood(nq);
+    }
+    case "list_files": {
+      const q = (args?.query ?? args) as unknown as Partial<ListFilesQuery>;
+      return mockListFiles({
+        contract_version: CONTRACT_VERSION,
+        workspace_id: typeof q?.workspace_id === "string" ? q.workspace_id : WORKSPACE_ID,
+      });
+    }
+    case "list_children": {
+      const q = (args?.query ?? args) as unknown as Partial<ChildrenQuery>;
+      return mockListChildren({
+        contract_version: CONTRACT_VERSION,
+        parent_id: typeof q?.parent_id === "string" ? q.parent_id : "",
+        limit: typeof q?.limit === "number" ? q.limit : 100,
+      });
+    }
+    case "get_node_detail": {
+      const q = (args?.query ?? args) as unknown as Partial<NodeDetailQuery>;
+      return mockGetNodeDetail({
+        contract_version: CONTRACT_VERSION,
+        node_id: typeof q?.node_id === "string" ? q.node_id : "",
+        limit: typeof q?.limit === "number" ? q.limit : 20,
+      });
+    }
+    case "get_source_snippet": {
+      const q = (args?.query ?? args) as unknown as Partial<SourceSnippetQuery>;
+      return mockGetSourceSnippet({
+        contract_version: CONTRACT_VERSION,
+        node_id: typeof q?.node_id === "string" ? q.node_id : "",
+      });
     }
     default:
       throw new Error(`mock mode: unknown command "${cmd}"`);
