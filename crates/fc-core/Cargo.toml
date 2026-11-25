@@ -7,11 +7,11 @@ description = "FriendlyCode core: contracts, identity, workspace discovery, SQLi
 
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 sha2.workspace = true
 rusqlite.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile = "3"

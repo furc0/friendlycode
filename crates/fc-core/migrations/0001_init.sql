@@ -1,6 +1,8 @@
 -- FriendlyCode local index schema, migration 0001.
 -- SQLite stores a REBUILDABLE derived index (docs/architecture/overview.md §4).
 -- Raw source code is never stored here.
+-- NOTE: foreign_keys is enforced per-connection in storage::open_db; the
+-- PRAGMA below is a safeguard for manual sqlite3 sessions.
 
 PRAGMA foreign_keys = ON;
 
