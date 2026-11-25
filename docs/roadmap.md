@@ -1,0 +1,83 @@
+# Implementation Roadmap
+
+Status: proposed  
+Guideline: build and verify a thin vertical slice before expanding scope.
+
+## Phase 0 — Architecture and contracts
+- [x] Choose initial platform direction (ADR-001).
+- [x] Define graph concepts and provenance requirements.
+- [x] Define local-first and collaboration boundaries.
+- [ ] Review specification and resolve open questions.
+- [ ] Define versioned Rust/TypeScript DTO contracts.
+- [ ] Write SQL migrations and migration tests.
+
+Exit criteria: data contracts and repository boundaries are reviewed and internally consistent.
+
+## Phase 1 — Desktop shell and local workspace
+- Tauri 2 + React/TypeScript shell.
+- Rust core command boundary.
+- Workspace selection and safe path handling.
+- Ignore configuration and progress/cancellation events.
+- Empty graph UI with search/navigation shell.
+
+Exit criteria: app opens a workspace safely and reports scan status without modifying source files.
+
+## Phase 2 — First language adapter and local index
+- Select the first target language based on the actual game repository.
+- Tree-sitter parser integration.
+- Extract files, modules, declarations, scopes, and direct call expressions.
+- Add language-specific semantic resolution where practical.
+- SQLite migrations, repository layer, and deterministic fixtures.
+- Full scan and incremental update.
+
+Exit criteria: fixtures produce stable nodes/edges; repeated indexing is idempotent; edits/deletes are reflected; parser errors do not erase last-known-good data.
+
+## Phase 3 — Graph browsing and inspection
+- Search by symbol/path/kind.
+- Project and file hierarchy.
+- Caller/callee neighborhood.
+- Node detail panel with summary, location, evidence, and freshness.
+- Progressive expansion, filters, graph size limits.
+- Open source location in configured editor.
+
+Exit criteria: developer navigates from a feature/file to a symbol and inspects why a relationship exists.
+
+## Phase 4 — Semantic metadata
+- Versioned workflow and constraint format.
+- Human-created semantic records.
+- AI proposal API with validation and review states.
+- Summary freshness tied to source hashes.
+- Metadata validation and merge-friendly format.
+
+Exit criteria: semantic knowledge survives rebuilds and Git collaboration; unreviewed proposals are visually distinct.
+
+## Phase 5 — Impact and AI context
+- Bounded dependency traversal.
+- Impact analysis with edge-path explanations.
+- Context builder with byte/token budget and relevance rules.
+- Provider-neutral read API.
+- Relevant tests and constraints included.
+- AI change proposal validation.
+
+Exit criteria: task-specific context is reproducible, bounded, explainable, and excludes unrelated graph regions.
+
+## Phase 6 — Online collaboration
+- Axum service and PostgreSQL schema.
+- Authentication and project-role authorization tests.
+- Project registration and explicit publish policy.
+- Revisioned push/pull API and durable client outbox.
+- Conflict resolution for semantic records.
+- Audit log, backup, and deletion/export procedures.
+
+Exit criteria: two clients share a reviewed graph revision, work offline, reconnect, and resolve concurrent edits without silent data loss.
+
+## Phase 7 — Quality and language expansion
+- Full consistency audit and recovery tools.
+- More language adapters based on actual usage.
+- Runtime trace ingestion where useful.
+- Performance benchmarks on representative large repositories.
+- Security review and release packaging.
+
+## Release gates
+
+Do not advance a phase merely because the UI looks complete. Each phase requires automated tests, documented limitations, and acceptance evidence. Keep unsupported language features explicit rather than implying complete analysis.
