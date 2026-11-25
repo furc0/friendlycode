@@ -1,0 +1,11 @@
+{
+  "name": "friendlycode",
+  "private": true,
+  "version": "0.1.0",
+  "description": "FriendlyCode monorepo: Rust core (crates/fc-core) + Tauri UI (app/). Root scripts delegate.",
+  "scripts": {
+    "test": "node app/_check.mjs",
+    "test:core": "cargo test -p fc-core",
+    "build:ui": "npm --prefix app run build"
+  }
+}
