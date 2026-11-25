@@ -1,0 +1,17 @@
+﻿S1 after delete: dangling_edges=0 unresolved_refs=1
+S1 reconstructed callee = "helper"
+S1 after reappear: edges=1 unresolved=0
+S1 PASS
+S2 edge CALLS from user id=a71034b3-7408-5c42-9f58-704c709cf317
+S2 edge TESTS from test_it id=6b90118b-4792-5502-bdfd-cc0681a2afbf
+S2 PASS (rows=2)
+S3 unresolved after run1=1, after re-parse=1
+S3 PASS
+S4 evidence rows on retry-created edge = 0
+S4 after 2nd delete: unresolved_refs=0 (expected 1, bug if 0)
+S4 after 2nd reappear: CALLS edges=0 (expected 1, bug if 0)
+S4 REPRODUCED: reference lost after second delete/restore cycle
+S5 edge TESTS from check
+S5 edge TESTS from checkpoint
+S5 REPRODUCED: checkpoint mislabeled TESTS (starts_with prefix collision)
+ALL SCRATCH PROBES DONE

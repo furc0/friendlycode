@@ -16,6 +16,7 @@ pub enum ErrorCode {
     Migration,
     ContractVersionMismatch,
     NotFound,
+    Parse,
     Internal,
 }
 
@@ -47,6 +48,8 @@ pub enum CoreError {
     ContractVersionMismatch { core: u32, request: u32 },
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("parse error: {0}")]
+    Parse(String),
     #[error("internal: {0}")]
     Internal(String),
 }
@@ -64,6 +67,7 @@ impl CoreError {
                 (ErrorCode::ContractVersionMismatch, false)
             }
             CoreError::NotFound(_) => (ErrorCode::NotFound, false),
+            CoreError::Parse(_) => (ErrorCode::Parse, true),
             CoreError::Internal(_) => (ErrorCode::Internal, true),
         };
         Diagnostic {

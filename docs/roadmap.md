@@ -8,27 +8,27 @@ Guideline: build and verify a thin vertical slice before expanding scope.
 - [x] Define graph concepts and provenance requirements.
 - [x] Define local-first and collaboration boundaries.
 - [ ] Review specification and resolve open questions.
-- [ ] Define versioned Rust/TypeScript DTO contracts.
-- [ ] Write SQL migrations and migration tests.
+- [x] Define versioned Rust/TypeScript DTO contracts.
+- [x] Write SQL migrations and migration tests.
 
 Exit criteria: data contracts and repository boundaries are reviewed and internally consistent.
 
 ## Phase 1 — Desktop shell and local workspace
-- Tauri 2 + React/TypeScript shell.
-- Rust core command boundary.
-- Workspace selection and safe path handling.
-- Ignore configuration and progress/cancellation events.
-- Empty graph UI with search/navigation shell.
+- [x] Tauri 2 + React/TypeScript shell. (UI scaffold with mock IPC; Tauri crate at shell-build stage.)
+- [x] Rust core command boundary. (`commands.rs`: open_workspace/scan_workspace/search/neighborhood.)
+- [x] Workspace selection and safe path handling.
+- [x] Ignore configuration and progress/cancellation events.
+- [x] Empty graph UI with search/navigation shell.
 
 Exit criteria: app opens a workspace safely and reports scan status without modifying source files.
 
 ## Phase 2 — First language adapter and local index
-- Select the first target language based on the actual game repository.
-- Tree-sitter parser integration.
-- Extract files, modules, declarations, scopes, and direct call expressions.
-- Add language-specific semantic resolution where practical.
-- SQLite migrations, repository layer, and deterministic fixtures.
-- Full scan and incremental update.
+- [x] Select the first target language (Rust first; multi-language adapter registry with generic fallback).
+- [x] Tree-sitter parser integration (tree-sitter 0.25 + tree-sitter-rust 0.24).
+- [x] Extract files, modules, declarations, scopes, and direct call expressions.
+- [ ] Add language-specific semantic resolution where practical (partial: unique-name + self/Self resolution; ambiguity => diagnostics).
+- [x] SQLite migrations, repository layer, and deterministic fixtures.
+- [x] Full scan and incremental update.
 
 Exit criteria: fixtures produce stable nodes/edges; repeated indexing is idempotent; edits/deletes are reflected; parser errors do not erase last-known-good data.
 

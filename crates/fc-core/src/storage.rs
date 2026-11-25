@@ -8,13 +8,17 @@ use std::path::Path;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
-use crate::contract::{FactState, NodeDto, NodeKind, SearchHit};
+use crate::contract::{
+    EdgeDto, EdgeType, FactState, NodeDto, NodeKind, Origin, SearchHit, SourceRange,
+    VerificationState,
+};
 use crate::error::CoreError;
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
+const MIGRATION_0002: &str = include_str!("../migrations/0002_unresolved_refs.sql");
 
 /// Latest schema version shipped with this build.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Open (or create) the index database and apply pending migrations.
 pub fn open_db(path: impl AsRef<Path>) -> Result<Connection, CoreError> {
@@ -62,7 +66,10 @@ pub fn migrate(conn: &Connection) -> Result<u32, CoreError> {
         )));
     }
 
-    let migrations: &[(u32, &str, &str)] = &[(1, "init", MIGRATION_0001)];
+    let migrations: &[(u32, &str, &str)] = &[
+        (1, "init", MIGRATION_0001),
+        (2, "unresolved_refs", MIGRATION_0002),
+    ];
     for (version, name, sql) in migrations {
         if *version <= current {
             continue;
@@ -174,7 +181,7 @@ pub fn upsert_node(conn: &Connection, n: &NodeDto) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn kind_str(k: NodeKind) -> &'static str {
+pub fn kind_str(k: NodeKind) -> &'static str {
     match k {
         NodeKind::Workspace => "workspace",
         NodeKind::Directory => "directory",
@@ -227,17 +234,56 @@ fn fact_state_from(s: &str) -> FactState {
 
 fn kind_from(s: &str) -> NodeKind {
     match s {
-        "file" => NodeKind::File,
+        "workspace" => NodeKind::Workspace,
         "directory" => NodeKind::Directory,
+        "file" => NodeKind::File,
+        "module" => NodeKind::Module,
         "function" => NodeKind::Function,
         "method" => NodeKind::Method,
         "class" => NodeKind::Class,
         "interface" => NodeKind::Interface,
+        "trait" => NodeKind::Trait,
+        "enum" => NodeKind::Enum,
+        "type_alias" => NodeKind::TypeAlias,
         "constant" => NodeKind::Constant,
         "variable" => NodeKind::Variable,
+        "field" => NodeKind::Field,
+        "parameter" => NodeKind::Parameter,
+        "macro" => NodeKind::Macro,
+        "ui_component" => NodeKind::UiComponent,
+        "event" => NodeKind::Event,
+        "state" => NodeKind::State,
+        "api_endpoint" => NodeKind::ApiEndpoint,
+        "asset" => NodeKind::Asset,
+        "configuration" => NodeKind::Configuration,
         "test" => NodeKind::Test,
+        "feature" => NodeKind::Feature,
+        "workflow" => NodeKind::Workflow,
+        "workflow_step" => NodeKind::WorkflowStep,
+        "constraint" => NodeKind::Constraint,
+        "external_dependency" => NodeKind::ExternalDependency,
         _ => NodeKind::Module,
     }
+}
+
+pub fn kind_str_pub(k: NodeKind) -> &'static str {
+    kind_str(k)
+}
+
+pub fn kind_from_pub(s: &str) -> NodeKind {
+    kind_from(s)
+}
+
+pub fn edge_type_str_pub(e: EdgeType) -> &'static str {
+    edge_type_str(e)
+}
+
+pub fn edge_type_from_pub(s: &str) -> EdgeType {
+    edge_type_from(s)
+}
+
+pub fn origin_from_pub(s: &str) -> Origin {
+    origin_from(s)
 }
 
 pub fn get_node(conn: &Connection, id: &str) -> Result<Option<NodeDto>, CoreError> {
@@ -320,6 +366,314 @@ pub fn search_nodes(
     Ok(hits)
 }
 
+// ---------------------------------------------------------------------------
+// Edges & evidence
+// ---------------------------------------------------------------------------
+
+fn origin_str(o: Origin) -> &'static str {
+    match o {
+        Origin::Parser => "parser",
+        Origin::Compiler => "compiler",
+        Origin::LanguageServer => "language_server",
+        Origin::RuntimeTrace => "runtime_trace",
+        Origin::Metadata => "metadata",
+        Origin::Human => "human",
+        Origin::AiProposal => "ai_proposal",
+    }
+}
+
+fn origin_from(s: &str) -> Origin {
+    match s {
+        "compiler" => Origin::Compiler,
+        "language_server" => Origin::LanguageServer,
+        "runtime_trace" => Origin::RuntimeTrace,
+        "metadata" => Origin::Metadata,
+        "human" => Origin::Human,
+        "ai_proposal" => Origin::AiProposal,
+        _ => Origin::Parser,
+    }
+}
+
+fn edge_type_str(e: EdgeType) -> &'static str {
+    match e {
+        EdgeType::Contains => "CONTAINS",
+        EdgeType::Defines => "DEFINES",
+        EdgeType::MemberOf => "MEMBER_OF",
+        EdgeType::Imports => "IMPORTS",
+        EdgeType::Extends => "EXTENDS",
+        EdgeType::Implements => "IMPLEMENTS",
+        EdgeType::DependsOnPackage => "DEPENDS_ON_PACKAGE",
+        EdgeType::Calls => "CALLS",
+        EdgeType::References => "REFERENCES",
+        EdgeType::Reads => "READS",
+        EdgeType::Writes => "WRITES",
+        EdgeType::UsesType => "USES_TYPE",
+        EdgeType::Emits => "EMITS",
+        EdgeType::SubscribesTo => "SUBSCRIBES_TO",
+        EdgeType::Renders => "RENDERS",
+        EdgeType::Tests => "TESTS",
+        EdgeType::Overrides => "OVERRIDES",
+        EdgeType::PassesAsCallback => "PASSES_AS_CALLBACK",
+        EdgeType::Registers => "REGISTERS",
+        EdgeType::Configures => "CONFIGURES",
+        EdgeType::PartOf => "PART_OF",
+        EdgeType::Requires => "REQUIRES",
+        EdgeType::MustBeCompatibleWith => "MUST_BE_COMPATIBLE_WITH",
+        EdgeType::Protects => "PROTECTS",
+        EdgeType::AlternativeTo => "ALTERNATIVE_TO",
+        EdgeType::ImplementsFeature => "IMPLEMENTS_FEATURE",
+        EdgeType::ConstrainedBy => "CONSTRAINED_BY",
+        EdgeType::HasStep => "HAS_STEP",
+        EdgeType::NextStep => "NEXT_STEP",
+        EdgeType::Triggers => "TRIGGERS",
+        EdgeType::BranchesTo => "BRANCHES_TO",
+        EdgeType::Starts => "STARTS",
+        EdgeType::Finishes => "FINISHES",
+    }
+}
+
+fn edge_type_from(s: &str) -> EdgeType {
+    match s {
+        "CONTAINS" => EdgeType::Contains,
+        "DEFINES" => EdgeType::Defines,
+        "MEMBER_OF" => EdgeType::MemberOf,
+        "IMPORTS" => EdgeType::Imports,
+        "EXTENDS" => EdgeType::Extends,
+        "IMPLEMENTS" => EdgeType::Implements,
+        "CALLS" => EdgeType::Calls,
+        "REFERENCES" => EdgeType::References,
+        "USES_TYPE" => EdgeType::UsesType,
+        "TESTS" => EdgeType::Tests,
+        "OVERRIDES" => EdgeType::Overrides,
+        _ => EdgeType::DependsOnPackage,
+    }
+}
+
+#[allow(dead_code)] // used when semantic edges get written (Phase 4)
+pub(crate) fn verification_str(v: VerificationState) -> &'static str {
+    match v {
+        VerificationState::Proposed => "proposed",
+        VerificationState::Confirmed => "confirmed",
+        VerificationState::Rejected => "rejected",
+        VerificationState::Superseded => "superseded",
+    }
+}
+
+/// Insert or refresh a parser-produced edge. Identity is deterministic from
+/// (source, target, type): re-indexing refreshes the same row (stable id,
+/// no churn). Human/semantic edges are never touched by this path.
+pub fn upsert_parser_edge(
+    conn: &Connection,
+    workspace_id: &str,
+    source_id: &str,
+    target_id: &str,
+    edge_type: EdgeType,
+    extractor_version: &str,
+) -> Result<String, CoreError> {
+    let id = crate::identity::edge_id(source_id, target_id, edge_type_str(edge_type));
+    conn.execute(
+        "INSERT INTO edges (id, workspace_id, source_id, target_id, edge_type,
+                            origin, fact_state, extractor_version)
+         VALUES (?1,?2,?3,?4,?5,'parser','current',?6)
+         ON CONFLICT(id) DO UPDATE SET
+            fact_state = 'current',
+            extractor_version = excluded.extractor_version,
+            updated_at = datetime('now')
+         WHERE edges.origin = 'parser'",
+        params![
+            id,
+            workspace_id,
+            source_id,
+            target_id,
+            edge_type_str(edge_type),
+            extractor_version
+        ],
+    )?;
+    Ok(id)
+}
+
+/// True if a (current) parser edge already exists — used to avoid inserting
+/// duplicate evidence when several refs resolve to the same edge in one run.
+pub fn parser_edge_exists(
+    conn: &Connection,
+    source_id: &str,
+    target_id: &str,
+    edge_type: EdgeType,
+) -> Result<bool, CoreError> {
+    let id = crate::identity::edge_id(source_id, target_id, edge_type_str(edge_type));
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM edges WHERE id=?1 AND fact_state='current'",
+        [&id],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+pub fn insert_evidence(
+    conn: &Connection,
+    edge_id: &str,
+    origin: Origin,
+    file_id: Option<&str>,
+    range: Option<&SourceRange>,
+    detail: Option<&str>,
+    source_hash: Option<&str>,
+) -> Result<(), CoreError> {
+    let id = uuid::Uuid::new_v4().to_string();
+    conn.execute(
+        "INSERT INTO edge_evidence (id, edge_id, origin, file_id, start_line, start_col,
+                                    end_line, end_col, detail, source_hash)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        params![
+            id,
+            edge_id,
+            origin_str(origin),
+            file_id,
+            range.map(|r| r.start_line as i64),
+            range.map(|r| r.start_col as i64),
+            range.map(|r| r.end_line as i64),
+            range.map(|r| r.end_col as i64),
+            detail,
+            source_hash
+        ],
+    )?;
+    Ok(())
+}
+
+/// Remove parser edges *leaving* the given file's nodes when the file is
+/// re-indexed (indexing.md §5). Only origin=parser: human/semantic edges are
+/// durable knowledge and survive re-indexes.
+pub fn remove_parser_edges_from_file(
+    conn: &Connection,
+    workspace_id: &str,
+    file_id: &str,
+) -> Result<usize, CoreError> {
+    let n = conn.execute(
+        "DELETE FROM edges
+         WHERE workspace_id = ?1 AND origin = 'parser'
+           AND source_id IN (SELECT id FROM nodes WHERE file_id = ?2)",
+        params![workspace_id, file_id],
+    )?;
+    Ok(n)
+}
+
+pub fn get_edge(conn: &Connection, id: &str) -> Result<Option<EdgeDto>, CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, source_id, target_id, edge_type, origin, fact_state, verification,
+                extractor_version, created_at, updated_at FROM edges WHERE id = ?1",
+    )?;
+    let mut rows = stmt.query_map([id], |r| {
+        let et: String = r.get(3)?;
+        let org: String = r.get(4)?;
+        let fs: String = r.get(5)?;
+        let ver: Option<String> = r.get(6)?;
+        Ok(EdgeDto {
+            id: r.get(0)?,
+            source_id: r.get(1)?,
+            target_id: r.get(2)?,
+            edge_type: edge_type_from(&et),
+            origin: origin_from(&org),
+            fact_state: fact_state_from(&fs),
+            verification: ver.map(|v| match v.as_str() {
+                "confirmed" => VerificationState::Confirmed,
+                "rejected" => VerificationState::Rejected,
+                "superseded" => VerificationState::Superseded,
+                _ => VerificationState::Proposed,
+            }),
+            extractor_version: r.get(7)?,
+            evidence: Vec::new(),
+            created_at: r.get(8)?,
+            updated_at: r.get(9)?,
+        })
+    })?;
+    match rows.next() {
+        Some(r) => Ok(Some(r?)),
+        None => Ok(None),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File index state (incremental support, indexing.md §4)
+// ---------------------------------------------------------------------------
+
+/// Current stored (content_hash, parser_version, status) for a file, if any.
+pub fn file_index_state(
+    conn: &Connection,
+    file_id: &str,
+) -> Result<Option<(String, String, String)>, CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT content_hash, parser_version, status FROM file_index_state WHERE file_id = ?1",
+    )?;
+    let mut rows = stmt.query_map([file_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    match rows.next() {
+        Some(r) => Ok(Some(r?)),
+        None => Ok(None),
+    }
+}
+
+pub fn set_file_index_state(
+    conn: &Connection,
+    file_id: &str,
+    content_hash: &str,
+    parser_version: &str,
+    extractor_version: &str,
+    run_id: Option<&str>,
+    status: &str,
+    last_error: Option<&str>,
+) -> Result<(), CoreError> {
+    conn.execute(
+        "INSERT INTO file_index_state (file_id, content_hash, parser_version,
+                                       extractor_version, last_index_run_id, status, last_error)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)
+         ON CONFLICT(file_id) DO UPDATE SET
+            content_hash = excluded.content_hash,
+            parser_version = excluded.parser_version,
+            extractor_version = excluded.extractor_version,
+            last_index_run_id = COALESCE(excluded.last_index_run_id, file_index_state.last_index_run_id),
+            status = excluded.status,
+            last_error = excluded.last_error,
+            updated_at = datetime('now')",
+        params![file_id, content_hash, parser_version, extractor_version, run_id, status, last_error],
+    )?;
+    Ok(())
+}
+
+pub fn mark_file_removed(conn: &Connection, file_id: &str) -> Result<(), CoreError> {
+    conn.execute(
+        "UPDATE files SET lifecycle_state='removed', updated_at=datetime('now') WHERE id=?1",
+        [file_id],
+    )?;
+    Ok(())
+}
+
+pub fn create_index_run(
+    conn: &Connection,
+    id: &str,
+    workspace_id: &str,
+    mode: &str,
+    files_total: u64,
+) -> Result<(), CoreError> {
+    conn.execute(
+        "INSERT INTO index_runs (id, workspace_id, mode, files_total) VALUES (?1,?2,?3,?4)",
+        params![id, workspace_id, mode, files_total as i64],
+    )?;
+    Ok(())
+}
+
+pub fn finish_index_run(
+    conn: &Connection,
+    id: &str,
+    done: u64,
+    failed: u64,
+    status: &str,
+) -> Result<(), CoreError> {
+    conn.execute(
+        "UPDATE index_runs SET files_done=?2, files_failed=?3, status=?4,
+         finished_at=datetime('now') WHERE id=?1",
+        params![id, done as i64, failed as i64, status],
+    )?;
+    Ok(())
+}
+
 /// Tombstone nodes of a file that disappeared from a newer scan of that file
 /// (indexing.md §5: mark removed, do not erase).
 pub fn mark_file_nodes_removed(conn: &Connection, file_id: &str) -> Result<usize, CoreError> {
@@ -368,7 +722,7 @@ mod tests {
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, SCHEMA_VERSION as i64);
     }
 
     #[test]
@@ -384,6 +738,7 @@ mod tests {
         for t in [
             "workspaces",
             "files",
+            "unresolved_refs",
             "nodes",
             "node_locations",
             "edges",

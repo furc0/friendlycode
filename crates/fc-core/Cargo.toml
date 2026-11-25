@@ -11,6 +11,8 @@ thiserror.workspace = true
 uuid.workspace = true
 sha2.workspace = true
 rusqlite.workspace = true
+tree-sitter.workspace = true
+tree-sitter-rust.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

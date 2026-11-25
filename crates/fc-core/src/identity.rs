@@ -34,6 +34,13 @@ pub fn symbol_canonical_key(
     )
 }
 
+/// Deterministic edge ID: a parser edge is identified by its endpoints and
+/// type, so re-indexing refreshes the same row instead of churning ids.
+pub fn edge_id(source_id: &str, target_id: &str, edge_type: &str) -> String {
+    let ns = Uuid::new_v5(&Uuid::NAMESPACE_DNS, b"friendlycode.edge");
+    Uuid::new_v5(&ns, format!("{source_id}|{target_id}|{edge_type}").as_bytes()).to_string()
+}
+
 /// Deterministic node ID from a canonical key within a workspace namespace.
 pub fn node_id(workspace_key: &str, canonical_key: &str) -> String {
     Uuid::new_v5(&workspace_namespace(workspace_key), canonical_key.as_bytes()).to_string()
