@@ -26,3 +26,6 @@ rustc-ice-*.txt
 node_modules/ 
 dist/ 
 _setup/ 
+_review_scratch/ 
+_review_*.log 
+_setup/ 
