@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/fc-core",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v5", "serde"] }
+sha2 = "0.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
