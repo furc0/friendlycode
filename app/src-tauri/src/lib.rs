@@ -43,6 +43,22 @@ struct Current {
     root_path: String,
 }
 
+/// File in app_data remembering the last opened workspace root (plain path).
+const LAST_WS_FILE: &str = "last_workspace.txt";
+
+#[derive(Debug, Serialize)]
+struct LastWorkspace {
+    path: String,
+}
+
+fn last_ws_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?;
+    Ok(dir.join(LAST_WS_FILE))
+}
+
 /// Response shape for `list_children` (the UI mock returns `{nodes, truncated}`).
 #[derive(Debug, Clone, Serialize)]
 pub struct ChildrenResult {
@@ -115,12 +131,42 @@ fn open_workspace(app: AppHandle, query: OpenWorkspace, state: State<'_, AppStat
             root_path: info.root.clone(),
         });
     }
+    // Remember for the next launch (best-effort; failure must not break open).
+    if let Ok(p) = last_ws_path(&app) {
+        let _ = std::fs::create_dir_all(p.parent().unwrap());
+        let _ = std::fs::write(&p, info.root.as_bytes());
+    }
     // Tell the UI the workspace changed (informational; UI may ignore it).
     let _ = app.emit(
         "workspace-opened",
         serde_json::json!({ "workspace_id": info.workspace_id, "root": info.root }),
     );
     Ok(info)
+}
+
+/// Native folder picker. Blocking dialog on the IPC thread is fine here:
+/// the UI awaits it while the user chooses.
+#[tauri::command]
+fn pick_folder() -> Result<Option<String>, String> {
+    let picked = rfd::FileDialog::new()
+        .set_title("Open project folder")
+        .pick_folder();
+    Ok(picked.map(|p| p.to_string_lossy().into_owned()))
+}
+
+/// Last workspace opened in a previous run ({ path } or null).
+#[tauri::command]
+fn get_last_workspace(app: AppHandle) -> Result<Option<LastWorkspace>, String> {
+    let p = last_ws_path(&app)?;
+    let text = match std::fs::read_to_string(&p) {
+        Ok(t) => t,
+        Err(_) => return Ok(None),
+    };
+    let path = text.trim().to_string();
+    if path.is_empty() || !std::path::Path::new(&path).is_dir() {
+        return Ok(None);
+    }
+    Ok(Some(LastWorkspace { path }))
 }
 
 /// Long-running index run. Async + spawn_blocking so the scan never blocks
@@ -296,6 +342,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            pick_folder,
+            get_last_workspace,
             open_workspace,
             scan_workspace,
             search_nodes,

@@ -9,7 +9,7 @@ import {
   type OpenWorkspace,
   type WorkspaceInfo,
 } from "./types/contract";
-import { invoke, MOCK_EDGES, MOCK_NODES } from "./lib/tauri";
+import { invoke, isTauri, listenIndexEvent, MOCK_EDGES, MOCK_NODES } from "./lib/tauri";
 import { LeftPanel } from "./components/LeftPanel";
 import { CenterMap } from "./components/CenterMap";
 import { RightPanel } from "./components/RightPanel";
@@ -19,6 +19,11 @@ const WORKSPACE_PATH = "C:/mock/game";
 
 export default function App() {
   const [workspace, setWorkspace] = useState<WorkspaceInfo | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [scanError, setScanError] = useState<string | null>(null);
+  // Real shell with no workspace opened yet -> show the welcome screen.
+  const [welcome, setWelcome] = useState(false);
+  const [lastPath, setLastPath] = useState<string | null>(null);
   // "full" = whole mock graph until the first selection; "neighborhood" =
   // accumulated neighborhoods of everything selected since the last reset.
   const modeRef = useRef<"full" | "neighborhood">("full");
@@ -36,62 +41,123 @@ export default function App() {
     setEvents((prev) => [...prev, { event, at: Date.now() }]);
   }, []);
 
-  useEffect(() => {
-    let cancelled = false;
-    const started = performance.now();
-
-    async function boot() {
-      const req: OpenWorkspace = {
-        contract_version: CONTRACT_VERSION,
-        path: WORKSPACE_PATH,
-      };
-      const info = await invoke<WorkspaceInfo>("open_workspace", {
-        query: req,
-      });
-      if (cancelled) return;
-      setWorkspace(info);
-
-      const files = await invoke<string[]>("scan_workspace", {
-        workspace_id: info.workspace_id,
-      });
-      if (cancelled) return;
-
-      // Start screen: show the whole mock graph until the first selection —
-      // an empty canvas gives no clue what to search for.
-      setNodes(MOCK_NODES);
-      setEdges(MOCK_EDGES);
-
-      // Replay an indexing timeline into the bottom panel.
+  // Replay an indexing timeline into the bottom panel (mock mode only —
+  // the real shell streams genuine "index-event" payloads instead).
+  const replayMockEvents = useCallback(
+    (workspaceId: string, files: string[], started: number) => {
       pushEvent({
         type: "scan_started",
-        workspace_id: info.workspace_id,
+        workspace_id: workspaceId,
         total_files: files.length,
       });
       files.forEach((path, i) => {
         const t = window.setTimeout(() => {
-          if (!cancelled)
-            pushEvent({
-              type: "file_indexed",
-              workspace_id: info.workspace_id,
-              path,
-              done: i + 1,
-              total: files.length,
-            });
+          pushEvent({
+            type: "file_indexed",
+            workspace_id: workspaceId,
+            path,
+            done: i + 1,
+            total: files.length,
+          });
         }, 250 * (i + 1));
         timers.current.push(t);
       });
       const t = window.setTimeout(() => {
-        if (!cancelled)
-          pushEvent({
-            type: "index_finished",
-            workspace_id: info.workspace_id,
-            run_id: "run-mock-1",
-            indexed: files.length,
-            failed: 0,
-            duration_ms: Math.round(performance.now() - started),
-          });
+        pushEvent({
+          type: "index_finished",
+          workspace_id: workspaceId,
+          run_id: "run-mock-1",
+          indexed: files.length,
+          failed: 0,
+          duration_ms: Math.round(performance.now() - started),
+        });
       }, 250 * (files.length + 1));
       timers.current.push(t);
+    },
+    [pushEvent],
+  );
+
+  /** Open a workspace at `path` and run an (incremental) index scan. */
+  const openAndScan = useCallback(
+    async (path: string) => {
+      setScanError(null);
+      setWelcome(false);
+      const started = performance.now();
+      try {
+        const req: OpenWorkspace = {
+          contract_version: CONTRACT_VERSION,
+          path,
+        };
+        const info = await invoke<WorkspaceInfo>("open_workspace", {
+          query: req,
+        });
+        setWorkspace(info);
+        setScanning(true);
+        const files = await invoke<string[]>("scan_workspace", {
+          workspace_id: info.workspace_id,
+        });
+        if (!isTauri()) {
+          // Mock mode: show the demo graph and fake the event timeline.
+          setNodes(MOCK_NODES);
+          setEdges(MOCK_EDGES);
+          replayMockEvents(info.workspace_id, files, started);
+        }
+        // Real mode: genuine index-event stream already fed the bottom
+        // panel via listenIndexEvent; the graph fills on first selection.
+      } catch (err) {
+        setScanError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setScanning(false);
+      }
+    },
+    [replayMockEvents],
+  );
+
+  /** Native folder picker (mock mode returns the demo path instantly). */
+  const handleOpen = useCallback(async () => {
+    try {
+      const picked = await invoke<string | null>("pick_folder");
+      if (picked) await openAndScan(picked);
+    } catch (err) {
+      setScanError(err instanceof Error ? err.message : String(err));
+    }
+  }, [openAndScan]);
+
+  // Boot: real shell restores the last workspace (or shows welcome);
+  // mock mode boots straight into the demo graph.
+  useEffect(() => {
+    let cancelled = false;
+
+    async function boot() {
+      if (!isTauri()) {
+        const req: OpenWorkspace = {
+          contract_version: CONTRACT_VERSION,
+          path: WORKSPACE_PATH,
+        };
+        const info = await invoke<WorkspaceInfo>("open_workspace", {
+          query: req,
+        });
+        if (cancelled) return;
+        setWorkspace(info);
+        const files = await invoke<string[]>("scan_workspace", {
+          workspace_id: info.workspace_id,
+        });
+        if (cancelled) return;
+        setNodes(MOCK_NODES);
+        setEdges(MOCK_EDGES);
+        replayMockEvents(info.workspace_id, files, performance.now());
+        return;
+      }
+      const last = await invoke<{ path: string } | null>(
+        "get_last_workspace",
+      );
+      if (cancelled) return;
+      if (last?.path) {
+        setLastPath(last.path);
+        await openAndScan(last.path);
+      } else {
+        setWelcome(true);
+      }
     }
 
     void boot();
@@ -100,6 +166,13 @@ export default function App() {
       timers.current.forEach((t) => window.clearTimeout(t));
       timers.current = [];
     };
+    // Boot runs once per app lifetime.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Stream real indexing progress from the shell into the bottom panel.
+  useEffect(() => {
+    if (isTauri()) void listenIndexEvent((ev) => pushEvent(ev as IndexEvent));
   }, [pushEvent]);
 
   const selectNode = useCallback((id: string) => {
@@ -151,8 +224,13 @@ export default function App() {
     setRootId(null);
     setNeighborhoodError(null);
     modeRef.current = "full";
-    setNodes(MOCK_NODES);
-    setEdges(MOCK_EDGES);
+    if (!isTauri()) {
+      setNodes(MOCK_NODES);
+      setEdges(MOCK_EDGES);
+    } else {
+      setNodes([]);
+      setEdges([]);
+    }
   }, []);
 
   // Keyboard shortcut: R resets the graph (when not typing in an input).
@@ -178,7 +256,32 @@ export default function App() {
       <header className="header">
         <span className="logo">FriendlyCode</span>
         <span className="workspace mono">
-          {workspace ? `${workspace.name} — ${workspace.root}` : "opening workspace…"}
+          {workspace
+            ? `${workspace.name} — ${workspace.root}`
+            : welcome
+              ? "no project opened"
+              : "opening workspace…"}
+        </span>
+        <span className="header-actions">
+          {scanning && <span className="hint">scanning…</span>}
+          <button
+            className="btn"
+            onClick={() => void handleOpen()}
+            disabled={scanning}
+            title="Choose a project folder to index"
+          >
+            Open project
+          </button>
+          {workspace && (
+            <button
+              className="btn"
+              onClick={() => void openAndScan(workspace.root)}
+              disabled={scanning}
+              title="Re-scan the current workspace (incremental)"
+            >
+              Rescan
+            </button>
+          )}
         </span>
         <span className="contract mono">contract v{CONTRACT_VERSION}</span>
       </header>
@@ -187,15 +290,47 @@ export default function App() {
           workspaceId={workspace?.workspace_id ?? null}
           onSelect={(node: NodeDto) => selectNode(node.id)}
         />
-        <CenterMap
-          nodes={nodes}
-          edges={edges}
-          selectedId={selectedId}
-          rootId={rootId}
-          loading={neighborhoodBusy}
-          onSelect={selectNode}
-          onReset={resetGraph}
-        />
+        {welcome ? (
+          <div className="panel welcome" aria-label="Welcome">
+            <div className="welcome-card">
+              <h1>FriendlyCode</h1>
+              <p>
+                Indexes a codebase into a navigable graph of symbols, calls
+                and tests — with evidence for every relation.
+              </p>
+              <button
+                className="btn btn-primary"
+                onClick={() => void handleOpen()}
+                disabled={scanning}
+              >
+                Open project folder
+              </button>
+              {lastPath && (
+                <button
+                  className="btn"
+                  onClick={() => void openAndScan(lastPath)}
+                  disabled={scanning}
+                >
+                  Reopen {lastPath}
+                </button>
+              )}
+              <p className="hint">
+                Rust projects are indexed fully today; other languages are
+                listed as files until their adapter lands.
+              </p>
+            </div>
+          </div>
+        ) : (
+          <CenterMap
+            nodes={nodes}
+            edges={edges}
+            selectedId={selectedId}
+            rootId={rootId}
+            loading={neighborhoodBusy}
+            onSelect={selectNode}
+            onReset={resetGraph}
+          />
+        )}
         <RightPanel
           selectedId={selectedId}
           nodes={nodes}
@@ -203,6 +338,9 @@ export default function App() {
         />
         <BottomPanel events={events} />
       </div>
+      {scanError && (
+        <div className="error app-error">workspace failed: {scanError}</div>
+      )}
       {neighborhoodError && (
         <div className="error app-error">get_neighborhood failed: {neighborhoodError}</div>
       )}

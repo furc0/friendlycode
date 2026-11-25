@@ -32,6 +32,12 @@ interface TauriGlobal {
   core?: {
     invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
   };
+  event?: {
+    listen?: (
+      event: string,
+      handler: (payload: { payload: unknown }) => void,
+    ) => Promise<unknown>;
+  };
 }
 
 declare global {
@@ -49,6 +55,24 @@ export async function invoke<T>(
     return (await tauri.core.invoke(cmd, args)) as T;
   }
   return (await mockInvoke(cmd, args)) as T;
+}
+
+/** True when running inside the real Tauri shell (not the vite mock mode). */
+export function isTauri(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    Boolean(window.__TAURI__?.core?.invoke)
+  );
+}
+
+/** Subscribe to backend "index-event" stream (real shell only). */
+export async function listenIndexEvent(
+  cb: (event: unknown) => void,
+): Promise<void> {
+  const listen =
+    typeof window !== "undefined" ? window.__TAURI__?.event?.listen : undefined;
+  if (!listen) return;
+  await listen("index-event", (payload) => cb(payload.payload));
 }
 
 // ---------------------------------------------------------------------------
@@ -540,6 +564,12 @@ async function mockInvoke(
 ): Promise<unknown> {
   await Promise.resolve(); // keep the call async like real IPC
   switch (cmd) {
+    case "pick_folder":
+      // Mock mode has no native dialog: pretend the user picked the demo.
+      return MOCK_ROOT;
+    case "get_last_workspace":
+      // Fresh demo session: nothing was opened before.
+      return null;
     case "open_workspace":
       return mockOpenWorkspace();
     case "scan_workspace":
