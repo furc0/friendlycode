@@ -5,7 +5,6 @@ import {
   type FileGraphResult,
   type IndexEvent,
   type Neighborhood,
-  type NeighborhoodQuery,
   type NodeDto,
   type OpenWorkspace,
   type WorkspaceInfo,
@@ -44,11 +43,24 @@ export default function App() {
   // Real shell with no workspace opened yet -> show the welcome screen.
   const [welcome, setWelcome] = useState(false);
   const [lastPath, setLastPath] = useState<string | null>(null);
-  // "full" = whole mock graph until the first selection; "neighborhood" =
-  // accumulated neighborhoods of everything selected since the last reset;
-  // "file" = the file-subgraph view (file center, its symbols + their edges).
-  const modeRef = useRef<"full" | "neighborhood" | "file">("full");
-  const nbReqRef = useRef(0);
+  // "full" = whole-project overview until the first selection; "neighborhood"
+  // = relation branches layered on top of it. Selections NEVER re-center the
+  // map: every expansion grows a cluster AROUND the clicked node, so the
+  // base map stays exactly where the user left it.
+  const modeRef = useRef<"full" | "neighborhood">("full");
+  // Latest nodes/edges for expansion logic without stale closures.
+  const nodesRef = useRef<NodeDto[]>([]);
+  const edgesRef = useRef<EdgeDto[]>([]);
+  // Monotonic id of the last expansion request (out-of-order response guard).
+  const expandSeqRef = useRef(0);
+  // child id -> parent id for nodes added by an expansion: a node clicked
+  // INSIDE an expanded branch grows the next level around itself (the
+  // explored path stays visible); a click outside any branch grows a new one.
+  // Kept in state (copied on change) so the map re-layouts on every update.
+  const parentOfRef = useRef(new Map<string, string>());
+  const [parentOf, setParentOf] = useState<Map<string, string>>(
+    () => new Map(),
+  );
   const [nodes, setNodes] = useState<NodeDto[]>([]);
   const [edges, setEdges] = useState<EdgeDto[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -71,6 +83,9 @@ export default function App() {
   // Latest selection/mode for the auto-refresh reload (avoids stale closures).
   const selectedRef = useRef<string | null>(null);
   selectedRef.current = selectedId;
+  // Latest graph for expandFrom (avoids stale closures inside async chains).
+  nodesRef.current = nodes;
+  edgesRef.current = edges;
 
   const pushEvent = useCallback((event: IndexEvent) => {
     setEvents((prev) => [...prev, { event, at: Date.now() }]);
@@ -125,47 +140,128 @@ export default function App() {
     }
   }, []);
 
-  /** Reload the current view (overview, selected neighborhood or file
-   *  graph) in place — used by auto-refresh; pan/zoom and other state survive. */
+  /** Expand one node's relations as a cluster AROUND the node itself — the
+   *  node never moves to the center. Fresh clicks replace the previous
+   *  branch (unless the node lives inside the current branch: then the
+   *  explored path stays and the new level grows around the node). */
+  const expandFrom = useCallback(async (nodeId: string, drill: boolean) => {
+    const reqId = ++expandSeqRef.current;
+    setNeighborhoodBusy(true);
+    setNeighborhoodError(null);
+    setSelectedId(nodeId);
+    setRootId(nodeId);
+    setRootIsFile(false);
+    try {
+      const detail = await invoke<import("./types/contract").NodeDetail>(
+        "get_node_detail",
+        {
+          query: { contract_version: CONTRACT_VERSION, node_id: nodeId, limit: 1 },
+        },
+      );
+      const isFile = detail.node.kind === "file";
+      setRootIsFile(isFile);
+      let addNodes: NodeDto[];
+      let addEdges: EdgeDto[];
+      if (isFile) {
+        // File: its symbols + every edge of every symbol + external ends.
+        const fg = await invoke<FileGraphResult>("get_file_graph", {
+          query: { contract_version: CONTRACT_VERSION, file_id: nodeId, limit: 150 },
+        });
+        addNodes = fg.nodes;
+        addEdges = fg.edges;
+      } else {
+        const nb = await invoke<Neighborhood>("get_neighborhood", {
+          query: {
+            contract_version: CONTRACT_VERSION,
+            node_id: nodeId,
+            depth: 1,
+            edge_types: [],
+            limit: 120,
+          },
+        });
+        addNodes = nb.nodes;
+        addEdges = nb.edges;
+      }
+      if (reqId !== expandSeqRef.current) return;
+      // Branch membership: a node already on the map belongs to the branch
+      // it arrived with; only NEW nodes become children of this expansion.
+      const current = nodesRef.current;
+      const known = new Set(current.map((n) => n.id));
+      const fresh = addNodes.filter((n) => !known.has(n.id));
+      const nextParents = new Map(parentOfRef.current);
+      for (const n of fresh) nextParents.set(n.id, nodeId);
+      // Branch replacement: a fresh (non-drill) click drops the old
+      // branch's exclusive nodes — the base map stays untouched.
+      let keptNodes = current;
+      let keptEdges = edgesRef.current;
+      if (!drill) {
+        const keep = new Set<string>([nodeId]);
+        for (const child of nextParents.keys()) {
+          if (child === nodeId) continue;
+          // Belongs to the new branch only if its parent chain reaches
+          // nodeId (parents are recorded before children, so one pass in
+          // insertion order suffices).
+          const p = nextParents.get(child)!;
+          if (p === nodeId || keep.has(p)) keep.add(child);
+        }
+        const drop = new Set<string>();
+        for (const n of current) {
+          if (n.id === nodeId || keep.has(n.id)) continue;
+          if (nextParents.has(n.id)) drop.add(n.id); // exclusive branch member
+        }
+        if (drop.size > 0) {
+          for (const id of drop) nextParents.delete(id);
+          keptNodes = current.filter((n) => !drop.has(n.id));
+          keptEdges = keptEdges.filter(
+            (e) => !drop.has(e.source_id) && !drop.has(e.target_id),
+          );
+        }
+      }
+      const byId = new Map(keptNodes.map((n) => [n.id, n]));
+      for (const n of addNodes) byId.set(n.id, n);
+      const eById = new Map(keptEdges.map((e) => [e.id, e]));
+      for (const e of addEdges) {
+        // Only draw edges whose both ends are on the map.
+        if (byId.has(e.source_id) && byId.has(e.target_id)) eById.set(e.id, e);
+      }
+      parentOfRef.current = nextParents;
+      setParentOf(new Map(nextParents));
+      const nextNodes = [...byId.values()];
+      const nextEdges = [...eById.values()];
+      // Sync refs immediately: the replay chain calls expandFrom again
+      // before React re-renders, and each level must see the previous one.
+      nodesRef.current = nextNodes;
+      edgesRef.current = nextEdges;
+      setNodes(nextNodes);
+      setEdges(nextEdges);
+      modeRef.current = "neighborhood";
+    } catch (err: unknown) {
+      if (reqId === expandSeqRef.current) {
+        setNeighborhoodError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (reqId === expandSeqRef.current) setNeighborhoodBusy(false);
+    }
+  }, []);
+
+  /** Reload the current view in place — used by auto-refresh; pan/zoom
+   *  survive. The explored expansion chain is replayed from the overview so
+   *  the branch the user drilled into is rebuilt with fresh data. */
   const reloadGraph = useCallback(async () => {
     const sel = selectedRef.current;
-    if (modeRef.current === "file" && sel) {
-      try {
-        const fg = await invoke<FileGraphResult>("get_file_graph", {
-          query: { contract_version: CONTRACT_VERSION, file_id: sel, limit: 150 },
-        });
-        setNodes(fg.nodes);
-        setEdges(fg.edges);
-      } catch {
-        /* keep the stale view if the refresh failed */
-      }
-    } else if (modeRef.current === "neighborhood" && sel) {
-      const req: NeighborhoodQuery = {
-        contract_version: CONTRACT_VERSION,
-        node_id: sel,
-        depth: 2,
-        edge_types: [],
-        limit: 100,
-      };
-      try {
-        const nb = await invoke<Neighborhood>("get_neighborhood", { query: req });
-        setNodes((prev) => {
-          const byId = new Map(prev.map((n) => [n.id, n]));
-          for (const n of nb.nodes) byId.set(n.id, n);
-          return [...byId.values()];
-        });
-        setEdges((prev) => {
-          const byId = new Map(prev.map((e) => [e.id, e]));
-          for (const e of nb.edges) byId.set(e.id, e);
-          return [...byId.values()];
-        });
-      } catch {
-        /* keep the stale view if the refresh failed */
-      }
-    } else {
+    if (modeRef.current !== "neighborhood" || !sel) {
       await loadOverview();
+      return;
     }
-  }, [loadOverview]);
+    await loadOverview();
+    const chain: string[] = [];
+    let cur: string | null = sel;
+    for (let i = 0; cur && i < 8; i += 1) {
+      chain.unshift(cur);
+      cur = parentOfRef.current.get(cur) ?? null;
+    }
+    for (const id of chain) await expandFrom(id, true);
+  }, [loadOverview, expandFrom]);
 
   /** Open a workspace at `path` and run an (incremental) index scan. */
   const openAndScan = useCallback(
@@ -387,6 +483,8 @@ export default function App() {
           if (!sub) continue;
           if (sub.node.file_id) ids.add(sub.node.file_id);
           if (sub.file) ids.add(sub.file.id);
+          if (sub.node.parent_id)
+            parentOfRef.current.set(sub.node.id, sub.node.parent_id);
         }
         // Ancestor chain (file → modules/classes → the symbol itself) so
         // the tree auto-expands down to where the selection lives.
@@ -418,91 +516,17 @@ export default function App() {
     };
   }, [selectedId]);
 
-  /** Show a FILE on the map: its symbols at the center with every edge of
-   *  every symbol (incoming/outgoing) and the external endpoints. This is
-   *  the "click a file → its relations light up" view. */
-  const selectFile = useCallback((fileId: string) => {
-    drillRef.current = false;
-    setSelectedId(fileId);
-    setNeighborhoodBusy(true);
-    setNeighborhoodError(null);
-    modeRef.current = "file";
-    setRootIsFile(true);
-    const reqId = ++nbReqRef.current;
-    void invoke<FileGraphResult>("get_file_graph", {
-      query: {
-        contract_version: CONTRACT_VERSION,
-        file_id: fileId,
-        limit: 150,
-      },
-    })
-      .then((fg) => {
-        if (reqId !== nbReqRef.current) return;
-        setNodes(fg.nodes);
-        setEdges(fg.edges);
-        setRootId(fileId);
-      })
-      .catch((err: unknown) => {
-        if (reqId !== nbReqRef.current) return;
-        setNeighborhoodError(err instanceof Error ? err.message : String(err));
-      })
-      .finally(() => {
-        if (reqId === nbReqRef.current) setNeighborhoodBusy(false);
-      });
-  }, []);
-
-  /** Select a symbol. drill=true (click inside an expanded tree branch)
-   *  keeps previously expanded branches; otherwise the tree resets to the
-   *  new selection's branches. File nodes switch to the file-graph view. */
-  const selectNode = useCallback((id: string, drill = false, kind?: string) => {
-    if (kind === "file") {
-      selectFile(id);
-      return;
-    }
-    drillRef.current = drill;
-    setSelectedId(id);
-    setNeighborhoodBusy(true);
-    setNeighborhoodError(null);
-    setRootIsFile(false);
-    const wasFull = modeRef.current !== "neighborhood";
-    modeRef.current = "neighborhood";
-    // Guard against out-of-order responses: only the latest request may
-    // update the graph (fast selection changes used to race here).
-    const reqId = ++nbReqRef.current;
-    const req: NeighborhoodQuery = {
-      contract_version: CONTRACT_VERSION,
-      node_id: id,
-      depth: 2,
-      edge_types: [],
-      limit: 100,
-    };
-    void invoke<Neighborhood>("get_neighborhood", { query: req })
-      .then((nb) => {
-        if (reqId !== nbReqRef.current) return;
-        // First selection switches the map from the full graph to the
-        // neighborhood view; later selections accumulate on top of it.
-        setNodes((prev) => {
-          const base = wasFull ? [] : prev;
-          const byId = new Map(base.map((n) => [n.id, n]));
-          for (const n of nb.nodes) byId.set(n.id, n);
-          return [...byId.values()];
-        });
-        setEdges((prev) => {
-          const base = wasFull ? [] : prev;
-          const byId = new Map(base.map((e) => [e.id, e]));
-          for (const e of nb.edges) byId.set(e.id, e);
-          return [...byId.values()];
-        });
-        setRootId(nb.root_id);
-      })
-      .catch((err: unknown) => {
-        if (reqId !== nbReqRef.current) return;
-        setNeighborhoodError(err instanceof Error ? err.message : String(err));
-      })
-      .finally(() => {
-        if (reqId === nbReqRef.current) setNeighborhoodBusy(false);
-      });
-  }, [selectFile]);
+  /** Select a node (file or symbol) on the map/tree/search: its relations
+   *  expand as a cluster around the node itself — the node does NOT move to
+   *  the center. drill=true (click inside an expanded branch) keeps the
+   *  explored path; a fresh click replaces the previous branch. */
+  const selectNode = useCallback(
+    (id: string, drill = false, _kind?: string) => {
+      drillRef.current = drill;
+      void expandFrom(id, drill);
+    },
+    [expandFrom],
+  );
 
   // QA/deep-link: ?node=<id> preselects a symbol once the app is mounted
   // (also handy for humans sharing a link to a symbol).
@@ -523,6 +547,8 @@ export default function App() {
     setRootIsFile(false);
     setNeighborhoodError(null);
     modeRef.current = "full";
+    parentOfRef.current = new Map();
+    setParentOf(new Map());
     if (!isTauri()) {
       setNodes(MOCK_NODES);
       setEdges(MOCK_EDGES);
@@ -704,6 +730,7 @@ export default function App() {
             edges={edges}
             selectedId={selectedId}
             rootId={rootId}
+            parentOf={parentOf}
             loading={neighborhoodBusy}
             onSelect={(id: string, kind?: string) => selectNode(id, false, kind)}
             onReset={resetGraph}

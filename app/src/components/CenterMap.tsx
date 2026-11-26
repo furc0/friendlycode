@@ -6,8 +6,11 @@ interface Props {
   nodes: NodeDto[];
   edges: EdgeDto[];
   selectedId: string | null;
-  /** Root of the current neighborhood (drawn at the center, ring = its neighbors). */
+  /** Focus of the current view (its relations are expanded around it). */
   rootId: string | null;
+  /** child id -> parent id for nodes revealed by an expansion: they are
+   *  laid out as a cluster AROUND the parent, never at the map center. */
+  parentOf?: Map<string, string>;
   /** True while the neighborhood request for the selection is in flight. */
   loading?: boolean;
   onSelect: (id: string, kind?: string) => void;
@@ -93,6 +96,7 @@ export function CenterMap({
   edges,
   selectedId,
   rootId,
+  parentOf,
   loading,
   onSelect,
   onReset,
@@ -189,28 +193,79 @@ export function CenterMap({
     svgRef.current?.releasePointerCapture(e.pointerId);
   };
 
-  // Root of the neighborhood sits at the center; everything else stays on a
-  // stable ring sorted by id so the layout doesn't jump between selections.
-  // radiusK multiplies the ring distance (layout scale, recomputed in place).
+  // Layout that NEVER re-centers on selection: base (overview) nodes keep
+  // their stable ring positions; nodes revealed by an expansion are placed
+  // as a cluster AROUND their parent, fanning outward from the map center
+  // ("the relation grid opens outside the circle"). Deeper levels grow
+  // around their own parent, so drilling reads as a growing branch.
   const positions = useMemo(() => {
     const map = new Map<string, { x: number; y: number }>();
-    const ring = nodes
-      .filter((n) => n.id !== rootId)
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    const parents = parentOf ?? new Map<string, string>();
+    const base = nodes
+      .filter((n) => !parents.has(n.id))
       .sort((a, b) => a.id.localeCompare(b.id));
-    const n = Math.max(ring.length, 1);
+    const n = Math.max(base.length, 1);
     const radius = RADIUS * radiusK;
-    ring.forEach((node, i) => {
+    base.forEach((node, i) => {
       const angle = (2 * Math.PI * i) / n - Math.PI / 2;
       map.set(node.id, {
         x: CX + radius * Math.cos(angle),
         y: CY + radius * Math.sin(angle),
       });
     });
-    if (rootId && nodes.some((x) => x.id === rootId)) {
-      map.set(rootId, { x: CX, y: CY });
+    // Children of every node (expansion level), in stable id order.
+    // NOTE: the selected/root node is NOT moved to the center — it keeps
+    // its ring position, and its relations grow around it (user rule).
+    const kids = new Map<string, string[]>();
+    for (const node of nodes) {
+      const p = parents.get(node.id);
+      if (!p || !byId.has(p)) continue;
+      if (!kids.has(p)) kids.set(p, []);
+      kids.get(p)!.push(node.id);
+    }
+    for (const list of kids.values()) list.sort();
+    // BFS from roots of the branch forest: a parent is placed before its
+    // children, so each child can fan outward from the center->parent ray.
+    const queue: string[] = [];
+    for (const node of nodes) {
+      const p = parents.get(node.id);
+      if (!p || !byId.has(p) || !map.has(p)) queue.push(node.id);
+    }
+    // Roots of the forest (branch anchors) already have positions above;
+    // anything whose parent is still unplaced retries on the next pass.
+    let progress = true;
+    while (progress) {
+      progress = false;
+      for (const id of queue) {
+        if (map.has(id)) continue;
+        const p = parents.get(id)!;
+        const pp = map.get(p);
+        if (!pp) continue;
+        const siblings = kids.get(p)!;
+        const idx = siblings.indexOf(id);
+        // Direction from the map center through the parent (outward ray).
+        let dir = Math.atan2(pp.y - CY, pp.x - CX);
+        if (Math.hypot(pp.x - CX, pp.y - CY) < 1) dir = -Math.PI / 2;
+        // Fan siblings around the outward ray; a single child goes straight
+        // outward. Cluster distance scales with the layout radius so the
+        // radius slider spreads branches too.
+        const spread = Math.PI * 0.75;
+        const step = siblings.length > 1 ? spread / (siblings.length - 1) : 0;
+        const angle =
+          siblings.length > 1
+            ? dir - spread / 2 + step * idx
+            : dir + Math.PI / 3; // single child: slightly off-ray, less overlap
+        const dist = 70 * radiusK;
+        map.set(id, {
+          x: pp.x + dist * Math.cos(angle),
+          y: pp.y + dist * Math.sin(angle),
+        });
+        progress = true;
+      }
     }
     return { map, ordered: nodes };
-  }, [nodes, rootId, radiusK]);
+  }, [nodes, rootId, radiusK, parentOf]);
 
   // Selection emphasis: the selected node and its 1-hop neighbors stay at
   // full opacity, everything else dims.
