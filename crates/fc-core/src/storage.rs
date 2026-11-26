@@ -9,16 +9,18 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{
-    EdgeDto, EdgeType, EvidenceDto, FactState, FileEntry, NodeDto, NodeKind, Origin, SearchHit,
+    AppSettings, EdgeDto, EdgeType, EvidenceDto, FactState, FileEntry, NodeDto, NodeKind, Origin,
+    SearchHit,
     SourceRange, VerificationState,
 };
 use crate::error::CoreError;
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_unresolved_refs.sql");
+const MIGRATION_0003: &str = include_str!("../migrations/0003_settings.sql");
 
 /// Latest schema version shipped with this build.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Open (or create) the index database and apply pending migrations.
 pub fn open_db(path: impl AsRef<Path>) -> Result<Connection, CoreError> {
@@ -69,6 +71,7 @@ pub fn migrate(conn: &Connection) -> Result<u32, CoreError> {
     let migrations: &[(u32, &str, &str)] = &[
         (1, "init", MIGRATION_0001),
         (2, "unresolved_refs", MIGRATION_0002),
+        (3, "settings", MIGRATION_0003),
     ];
     for (version, name, sql) in migrations {
         if *version <= current {
@@ -87,6 +90,58 @@ pub fn migrate(conn: &Connection) -> Result<u32, CoreError> {
         tx.commit().map_err(|e| CoreError::Migration(e.to_string()))?;
     }
     Ok(SCHEMA_VERSION)
+}
+
+// ---------------------------------------------------------------------------
+// App settings (contract v3, migration 0003)
+// ---------------------------------------------------------------------------
+
+const SETTING_AST_INDEX: &str = "ast_index";
+const SETTING_AUTO_REFRESH: &str = "auto_refresh";
+
+fn setting_bool(conn: &Connection, key: &str, default: bool) -> Result<bool, CoreError> {
+    let v: Option<String> = conn
+        .query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            [key],
+            |r| r.get(0),
+        )
+        .ok();
+    Ok(match v.as_deref() {
+        Some("true") => true,
+        Some("false") => false,
+        // Missing row or garbage value: fall back to the documented default.
+        _ => default,
+    })
+}
+
+fn put_setting_bool(conn: &Connection, key: &str, value: bool) -> Result<(), CoreError> {
+    conn.execute(
+        "INSERT INTO app_settings (key, value, updated_at)
+         VALUES (?1, ?2, datetime('now'))
+         ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = datetime('now')",
+        params![key, if value { "true" } else { "false" }],
+    )?;
+    Ok(())
+}
+
+/// Read app settings; missing rows decode to [`crate::contract::AppSettings::default`].
+pub fn get_settings(conn: &Connection) -> Result<AppSettings, CoreError> {
+    let defaults = AppSettings::default();
+    Ok(AppSettings {
+        contract_version: crate::CONTRACT_VERSION,
+        ast_index: setting_bool(conn, SETTING_AST_INDEX, defaults.ast_index)?,
+        auto_refresh: setting_bool(conn, SETTING_AUTO_REFRESH, defaults.auto_refresh)?,
+    })
+}
+
+/// Persist app settings (upserts both keys).
+pub fn set_settings(conn: &Connection, s: &AppSettings) -> Result<(), CoreError> {
+    put_setting_bool(conn, SETTING_AST_INDEX, s.ast_index)?;
+    put_setting_bool(conn, SETTING_AUTO_REFRESH, s.auto_refresh)?;
+    Ok(())
 }
 
 pub fn schema_version(conn: &Connection) -> Result<u32, CoreError> {
@@ -495,6 +550,22 @@ pub fn graph_overview(
         ids = top_node_ids(conn, workspace_id, limit, false)?;
         truncated = ids.len() as u32 > limit;
         if ids.len() as u32 > limit {
+            ids.truncate(limit as usize);
+        }
+    }
+    if ids.is_empty() {
+        // AST index off (or nothing parsed yet): never show a blank map —
+        // fall back to the file-level graph (files, no semantic edges).
+        let mut stmt = conn.prepare(
+            "SELECT id FROM nodes
+             WHERE workspace_id = ?1 AND kind = 'file' AND lifecycle_state != 'removed'
+             ORDER BY name LIMIT ?2",
+        )?;
+        ids = stmt
+            .query_map(params![workspace_id, (limit as u64) + 1], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        truncated = ids.len() as u64 > limit as u64;
+        if truncated {
             ids.truncate(limit as usize);
         }
     }
@@ -1297,5 +1368,30 @@ mod tests {
         upsert_node(&conn, &cn).unwrap();
         let (nodes3, _, _) = graph_overview(&conn, ws, 60).unwrap();
         assert!(!nodes3.iter().any(|n| n.name == "c"));
+    }
+
+    #[test]
+    fn graph_overview_falls_back_to_files_when_ast_off() {
+        // AST index off: only file nodes exist, no semantic edges at all.
+        // The map must show files instead of being blank.
+        let conn = open_db_memory().unwrap();
+        let ws = "ws-ovf";
+        upsert_workspace(
+            &conn,
+            &NewWorkspace { id: ws.into(), key: "/ovf".into(), root_path: "C:/ovf".into(), name: "ovf".into() },
+        )
+        .unwrap();
+        let mut f1 = node(ws, "a.rs", "file:a.rs");
+        f1.kind = NodeKind::File;
+        let mut f2 = node(ws, "b.rs", "file:b.rs");
+        f2.kind = NodeKind::File;
+        upsert_node(&conn, &f1).unwrap();
+        upsert_node(&conn, &f2).unwrap();
+
+        let (nodes, edges, truncated) = graph_overview(&conn, ws, 60).unwrap();
+        assert_eq!(nodes.len(), 2, "file-only graph must still render files");
+        assert!(nodes.iter().all(|n| n.kind == NodeKind::File));
+        assert!(edges.is_empty());
+        assert!(!truncated);
     }
 }

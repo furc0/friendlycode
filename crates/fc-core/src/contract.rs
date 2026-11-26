@@ -385,6 +385,34 @@ pub struct Neighborhood {
     pub truncated: bool,
 }
 
+/// App-level settings (contract v3): AST indexing toggle and auto-refresh
+/// (file-watcher) toggle. Persisted in the `app_settings` KV table; the
+/// defaults apply when no rows exist yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub contract_version: u32,
+    /// When false, indexing stores only file nodes (no parser symbols/edges).
+    pub ast_index: bool,
+    /// When true, a file-watcher triggers incremental rescans on disk edits.
+    pub auto_refresh: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            contract_version: CONTRACT_VERSION,
+            ast_index: false,
+            auto_refresh: true,
+        }
+    }
+}
+
+impl Versioned for AppSettings {
+    fn version(&self) -> u32 {
+        self.contract_version
+    }
+}
+
 /// Progress/cancellation events emitted by long-running operations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -425,7 +453,7 @@ mod tests {
     fn dto_roundtrips_snake_case() {
         let q = OpenWorkspace::new("C:/game");
         let json = serde_json::to_string(&q).unwrap();
-        assert!(json.contains("\"contract_version\":2"));
+        assert!(json.contains("\"contract_version\":3"));
         let back: OpenWorkspace = serde_json::from_str(&json).unwrap();
         assert_eq!(q, back);
     }
@@ -464,8 +492,22 @@ mod tests {
         assert_eq!(detail, back);
 
         let q: ListFilesQuery =
-            serde_json::from_str("{\"contract_version\":2,\"workspace_id\":\"w1\"}").unwrap();
-        assert_eq!(q.version(), 2);
+            serde_json::from_str("{\"contract_version\":3,\"workspace_id\":\"w1\"}").unwrap();
+        assert_eq!(q.version(), 3);
+    }
+
+    #[test]
+    fn app_settings_defaults_and_wire_shape() {
+        let s = AppSettings::default();
+        assert!(!s.ast_index, "AST indexing is opt-in");
+        assert!(s.auto_refresh, "auto-refresh is on by default");
+        assert_eq!(s.version(), CONTRACT_VERSION);
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("\"contract_version\":3"));
+        assert!(json.contains("\"ast_index\":false"));
+        assert!(json.contains("\"auto_refresh\":true"));
+        let back: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(s, back);
     }
 
     #[test]

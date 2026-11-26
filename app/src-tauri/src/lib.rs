@@ -23,11 +23,19 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use fc_core::commands;
 use fc_core::contract::{
-    ChildrenQuery, IndexEvent, ListFilesQuery, Neighborhood, NeighborhoodQuery, NodeDetail,
-    NodeDetailQuery, NodeDto, OpenWorkspace, SearchHit, SearchQuery, SourceSnippet,
+    AppSettings, ChildrenQuery, IndexEvent, ListFilesQuery, Neighborhood, NeighborhoodQuery,
+    NodeDetail, NodeDetailQuery, NodeDto, OpenWorkspace, SearchHit, SearchQuery, SourceSnippet,
     SourceSnippetQuery, WorkspaceInfo,
 };
 use fc_core::{storage, CONTRACT_VERSION};
+
+/// File-watcher handle for auto-refresh (contract v3). Dropping it stops
+/// the OS watcher; dropping `tx` ends the debounce thread.
+struct WatcherHandle {
+    root: String,
+    _watcher: notify::RecommendedWatcher,
+    _tx: std::sync::mpsc::Sender<()>,
+}
 
 /// Current workspace remembered from `open_workspace` — needed because
 /// several Phase-3 queries do not carry the workspace root/path.
@@ -35,6 +43,11 @@ use fc_core::{storage, CONTRACT_VERSION};
 struct AppState {
     db: Mutex<Option<Connection>>,
     current: RwLock<Option<Current>>,
+    /// Active auto-refresh watcher (None when disabled or no workspace).
+    watcher: Mutex<Option<WatcherHandle>>,
+    /// Held for the duration of any index run so a watcher-triggered rescan
+    /// never overlaps a manual scan (try_lock -> skip when busy).
+    scan_lock: Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -141,6 +154,9 @@ fn open_workspace(app: AppHandle, query: OpenWorkspace, state: State<'_, AppStat
         "workspace-opened",
         serde_json::json!({ "workspace_id": info.workspace_id, "root": info.root }),
     );
+    // New workspace root: re-point (or stop) the auto-refresh watcher.
+    drop(guard);
+    sync_watcher(&app, &state);
     Ok(info)
 }
 
@@ -212,6 +228,11 @@ async fn scan_workspace(
 
     let result: Result<Vec<String>, String> = tauri::async_runtime::spawn_blocking(move || {
         let state: State<'_, AppState> = app.state();
+        // Serialize index runs: a watcher rescan skips while this runs.
+        let _scan_guard = state
+            .scan_lock
+            .lock()
+            .map_err(|_| "scan lock poisoned".to_string())?;
         let guard = state
             .db
             .lock()
@@ -357,6 +378,200 @@ fn get_source_snippet(
 }
 
 // ---------------------------------------------------------------------------
+// Settings + auto-refresh file-watcher (contract v3)
+// ---------------------------------------------------------------------------
+
+/// True when an FS event touches only ignorable directories (.git, target).
+fn event_is_ignorable(path: &std::path::Path) -> bool {
+    path.components().any(|c| match c {
+        std::path::Component::Normal(s) => {
+            let s = s.to_string_lossy();
+            s == ".git" || s == "target"
+        }
+        _ => false,
+    })
+}
+
+fn stop_watcher(state: &State<'_, AppState>) {
+    if let Ok(mut w) = state.watcher.lock() {
+        // Dropping the handle drops the watcher and tx -> debounce thread ends.
+        *w = None;
+    }
+}
+
+/// Align the watcher with settings + current workspace: run when
+/// auto_refresh is on, stop otherwise; re-point when the root changed.
+/// MUST be called with the db mutex NOT held (it locks the db itself).
+fn sync_watcher(app: &AppHandle, state: &State<'_, AppState>) {
+    let (auto_refresh, root_path) = {
+        let guard = match state.db.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let conn = match guard.as_ref() {
+            Some(c) => c,
+            None => return,
+        };
+        let auto = storage::get_settings(conn)
+            .map(|s| s.auto_refresh)
+            .unwrap_or(true);
+        drop(guard);
+        let root = match current(state) {
+            Ok(Some(c)) => c.root_path,
+            _ => String::new(),
+        };
+        (auto, root)
+    };
+    let already = state
+        .watcher
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|h| h.root.clone()))
+        .unwrap_or_default();
+    if !auto_refresh || root_path.is_empty() {
+        stop_watcher(state);
+        return;
+    }
+    if already == root_path {
+        return; // already watching the right root
+    }
+    stop_watcher(state);
+
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    use notify::Watcher as _;
+    let tx2 = tx.clone();
+    let mut watcher = match notify::recommended_watcher(
+        move |res: Result<notify::Event, notify::Error>| {
+            if let Ok(ev) = res {
+                let interesting = matches!(
+                    ev.kind,
+                    notify::EventKind::Create(_)
+                        | notify::EventKind::Modify(_)
+                        | notify::EventKind::Remove(_)
+                );
+                if interesting && ev.paths.iter().any(|p| !event_is_ignorable(p)) {
+                    let _ = tx2.send(());
+                }
+            }
+        },
+    ) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("watcher init failed: {e}");
+            return;
+        }
+    };
+    if let Err(e) = watcher.watch(
+        std::path::Path::new(&root_path),
+        notify::RecursiveMode::Recursive,
+    ) {
+        eprintln!("watcher watch({root_path}) failed: {e}");
+        return;
+    }
+    if let Ok(mut g) = state.watcher.lock() {
+        *g = Some(WatcherHandle {
+            root: root_path.clone(),
+            _watcher: watcher,
+            _tx: tx,
+        });
+    }
+
+    // Debounce thread: coalesce events for ~1500 ms, then one rescan.
+    let app3 = app.clone();
+    let spawn_res = std::thread::Builder::new()
+        .name("fc-auto-refresh".into())
+        .spawn(move || {
+            while rx.recv().is_ok() {
+                // Drain everything arriving inside the debounce window.
+                while rx
+                    .recv_timeout(std::time::Duration::from_millis(1500))
+                    .is_ok()
+                {}
+                rescan_for_watcher(&app3);
+            }
+            // rx disconnected: watcher handle dropped, thread exits.
+        });
+    if let Err(e) = spawn_res {
+        eprintln!("auto-refresh thread failed to start: {e}");
+        stop_watcher(state);
+    }
+}
+
+/// Incremental rescan triggered by the file-watcher. Skips (not queues)
+/// while another scan holds `scan_lock`, and stops itself if auto_refresh
+/// was disabled meanwhile. Emits `index://updated` with the IndexReport.
+fn rescan_for_watcher(app: &AppHandle) {
+    let state: State<'_, AppState> = app.state();
+    let root = {
+        let guard = match state.db.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let conn = match guard.as_ref() {
+            Some(c) => c,
+            None => return,
+        };
+        match storage::get_settings(conn) {
+            Ok(s) if s.auto_refresh => {}
+            _ => {
+                drop(guard);
+                stop_watcher(&state);
+                return;
+            }
+        }
+        match current(&state) {
+            Ok(Some(c)) => c.root_path,
+            _ => return,
+        }
+    };
+    // Never overlap a manual/other scan: skip this tick instead of queueing.
+    let _scan_guard = match state.scan_lock.try_lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    let guard = match state.db.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    let conn = match guard.as_ref() {
+        Some(c) => c,
+        None => return,
+    };
+    // The DB lives in app_data (outside the workspace), so this scan cannot
+    // re-trigger the watcher: no feedback loop.
+    match commands::scan_workspace(conn, &root, "", |_| {}) {
+        Ok(report) => {
+            let _ = app.emit("index://updated", &report);
+        }
+        Err(e) => eprintln!("auto-refresh scan failed: {e}"),
+    }
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    commands::get_settings(conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_settings(
+    app: AppHandle,
+    settings: AppSettings,
+    state: State<'_, AppState>,
+) -> Result<AppSettings, String> {
+    require_version("set_settings", settings.contract_version)?;
+    let applied = {
+        let guard = db(&state)?;
+        let conn = guard.as_ref().ok_or("database is not initialized")?;
+        commands::set_settings(conn, settings).map_err(|e| e.to_string())?
+    };
+    // auto_refresh may have flipped: start/stop the watcher accordingly.
+    sync_watcher(&app, &state);
+    Ok(applied)
+}
+
+// ---------------------------------------------------------------------------
 // App wiring
 // ---------------------------------------------------------------------------
 
@@ -388,7 +603,9 @@ pub fn run() {
             list_files,
             list_children,
             get_node_detail,
-            get_source_snippet
+            get_source_snippet,
+            get_settings,
+            set_settings
         ])
         .run(tauri::generate_context!())
         .expect("error while running FriendlyCode shell");

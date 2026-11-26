@@ -30,8 +30,13 @@ use crate::workspace::{scan_files, WorkspaceRoot};
 /// change; stored per file so old results are re-indexed automatically.
 pub const EXTRACTOR_VERSION: &str = "fc-2";
 
+/// parser_version recorded for files indexed while AST indexing is OFF.
+/// It never matches a real adapter, so turning AST back on forces a reparse
+/// of every such file (and only those) on the next scan.
+pub const AST_OFF_PARSER_VERSION: &str = "ast-off";
+
 /// Outcome of one indexing run.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize)]
 pub struct IndexReport {
     pub run_id: String,
     pub indexed: u64,
@@ -87,11 +92,16 @@ struct PendingRef {
 
 /// Index a workspace fully (incremental: unchanged files are skipped).
 /// `emit` receives progress events (UI feed / Tauri events).
+/// `ast_enabled=false`: only file nodes are created/updated (no parsing);
+/// all existing non-file nodes and parser edges are tombstoned so the map
+/// shows files only. Turning it back on reparses everything (the stored
+/// parser_version `ast-off` never matches an adapter).
 pub fn index_workspace(
     conn: &Connection,
     root: &WorkspaceRoot,
     rules: &IgnoreRules,
     registry: &Registry,
+    ast_enabled: bool,
     mut emit: impl FnMut(IndexEvent),
 ) -> Result<IndexReport, CoreError> {
     let t0 = Instant::now();
@@ -164,9 +174,12 @@ pub fn index_workspace(
         )?;
 
         // Incremental skip: same content + same parser + file not restored.
+        // With AST off the effective parser version is `ast-off`, so files
+        // indexed while AST was on are reprocessed (and vice versa).
+        let effective_parser = if ast_enabled { parser_version } else { AST_OFF_PARSER_VERSION };
         if let Some((old_hash, old_parser, status)) = storage::file_index_state(conn, &fnode.id)? {
             if status == "indexed" && !was_removed && old_hash == source_hash
-                && old_parser == parser_version
+                && old_parser == effective_parser
             {
                 report.skipped += 1;
                 emit(IndexEvent::FileIndexed {
@@ -177,6 +190,36 @@ pub fn index_workspace(
                 });
                 continue;
             }
+        }
+
+        // AST indexing disabled: maintain the file node only, tombstone this
+        // file's symbols and drop its parser edges/refs. No parsing happens.
+        if !ast_enabled {
+            storage::remove_parser_edges_from_file(conn, &workspace_id, &fnode.id)?;
+            storage::mark_file_nodes_removed(conn, &fnode.id)?;
+            conn.execute(
+                "DELETE FROM unresolved_refs WHERE file_id = ?1",
+                [&fnode.id],
+            )?;
+            storage::upsert_node(conn, &fnode)?;
+            storage::set_file_index_state(
+                conn,
+                &fnode.id,
+                &source_hash,
+                AST_OFF_PARSER_VERSION,
+                EXTRACTOR_VERSION,
+                Some(&run_id),
+                "indexed",
+                None,
+            )?;
+            report.skipped += 1;
+            emit(IndexEvent::FileIndexed {
+                workspace_id: workspace_id.clone(),
+                path: rel.clone(),
+                done: (i + 1) as u64,
+                total: files.len() as u64,
+            });
+            continue;
         }
 
         // Source (best-effort UTF-8; binary-ish files are skipped as failed).

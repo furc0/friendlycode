@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { EdgeDto, EdgeType, NodeDto, NodeKind } from "../types/contract";
 import { useI18n, type TKey } from "../lib/i18n";
 
@@ -19,6 +19,27 @@ const H = 640;
 const CX = W / 2;
 const CY = H / 2;
 const RADIUS = Math.min(W, H) / 2 - 90;
+
+/** Zoom bounds of the viewport transform. */
+const K_MIN = 0.2;
+const K_MAX = 4;
+const K_STEP = 1.25;
+/** Layout-radius (node spacing) bounds, multiplied into ring distances. */
+const R_MIN = 0.5;
+const R_MAX = 2.5;
+/** Label font size is counter-scaled but clamped to this readable range. */
+const FONT_MIN = 10;
+const FONT_MAX = 14;
+/** Labels longer than this get ellipsized (full name stays in `title`). */
+const LABEL_MAX = 24;
+
+/** Viewport transform: the <g> is drawn as translate(x,y) scale(k). */
+interface View {
+  x: number;
+  y: number;
+  k: number;
+}
+const IDLE_VIEW: View = { x: 0, y: 0, k: 1 };
 
 const KIND_COLORS: Partial<Record<NodeKind, string>> = {
   file: "#8b949e",
@@ -54,6 +75,19 @@ const LEGEND_KEYS: { key: TKey; color: string; dashed?: boolean }[] = [
   { key: "legend.other", color: DEFAULT_EDGE_COLOR },
 ];
 
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, v));
+}
+
+function truncate(s: string): string {
+  return s.length > LABEL_MAX ? `${s.slice(0, LABEL_MAX - 1)}…` : s;
+}
+
+/**
+ * SVG graph with pan/zoom: all nodes live inside one transformed <g>, so
+ * panning/zooming never mutates node coordinates. The layout radius slider
+ * scales node distances (positions are derived, not stored).
+ */
 export function CenterMap({
   nodes,
   edges,
@@ -64,26 +98,141 @@ export function CenterMap({
   onReset,
 }: Props) {
   const { t } = useI18n();
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const [view, setView] = useState<View>(IDLE_VIEW);
+  const [radiusK, setRadiusK] = useState(1);
+  const [panning, setPanning] = useState(false);
+  const panRef = useRef<{
+    sx: number;
+    sy: number;
+    vx: number;
+    vy: number;
+    moved: boolean;
+  } | null>(null);
+  // Survives pointerup so the trailing click event can be swallowed when
+  // the pointer gesture was a pan, not a node click.
+  const panMovedRef = useRef(false);
+
+  /** Convert client (screen) coordinates into viewBox units. */
+  const toViewBox = useCallback((clientX: number, clientY: number) => {
+    const rect = svgRef.current?.getBoundingClientRect();
+    if (!rect || rect.width === 0 || rect.height === 0) {
+      return { x: CX, y: CY };
+    }
+    return {
+      x: ((clientX - rect.left) / rect.width) * W,
+      y: ((clientY - rect.top) / rect.height) * H,
+    };
+  }, []);
+
+  /** Zoom by a factor around a viewBox-space point (default: canvas center). */
+  const zoomBy = useCallback((factor: number, px?: number, py?: number) => {
+    setView((v) => {
+      const k = clamp(v.k * factor, K_MIN, K_MAX);
+      const cx = px ?? CX;
+      const cy = py ?? CY;
+      const ratio = k / v.k;
+      return {
+        k,
+        x: cx - (cx - v.x) * ratio,
+        y: cy - (cy - v.y) * ratio,
+      };
+    });
+  }, []);
+
+  // Wheel zoom needs a non-passive listener to preventDefault (React's
+  // onWheel is passive on document level in some setups).
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const p = toViewBox(e.clientX, e.clientY);
+      zoomBy(e.deltaY < 0 ? K_STEP : 1 / K_STEP, p.x, p.y);
+    };
+    svg.addEventListener("wheel", onWheel, { passive: false });
+    return () => svg.removeEventListener("wheel", onWheel);
+  }, [toViewBox, zoomBy]);
+
+  const onPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.button !== 0) return;
+    const p = toViewBox(e.clientX, e.clientY);
+    panRef.current = { sx: p.x, sy: p.y, vx: view.x, vy: view.y, moved: false };
+    panMovedRef.current = false;
+    setPanning(true);
+    svgRef.current?.setPointerCapture(e.pointerId);
+  };
+
+  const onPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    const st = panRef.current;
+    const svg = svgRef.current;
+    if (!st || !svg) return;
+    const p = toViewBox(e.clientX, e.clientY);
+    const dx = p.x - st.sx;
+    const dy = p.y - st.sy;
+    // (moved flag updated below)
+    if (Math.abs(dx) + Math.abs(dy) > 2) {
+      st.moved = true;
+      panMovedRef.current = true;
+    }
+    // Screen-space delta -> viewBox units (svg is stretched to its box).
+    const rect = svg.getBoundingClientRect();
+    const scaleX = rect.width > 0 ? W / rect.width : 1;
+    const scaleY = rect.height > 0 ? H / rect.height : 1;
+    setView((v) => ({ ...v, x: st.vx + dx * scaleX, y: st.vy + dy * scaleY }));
+  };
+
+  const endPan = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (!panRef.current) return;
+    panRef.current = null;
+    setPanning(false);
+    svgRef.current?.releasePointerCapture(e.pointerId);
+  };
+
   // Root of the neighborhood sits at the center; everything else stays on a
   // stable ring sorted by id so the layout doesn't jump between selections.
+  // radiusK multiplies the ring distance (layout scale, recomputed in place).
   const positions = useMemo(() => {
     const map = new Map<string, { x: number; y: number }>();
     const ring = nodes
       .filter((n) => n.id !== rootId)
       .sort((a, b) => a.id.localeCompare(b.id));
     const n = Math.max(ring.length, 1);
+    const radius = RADIUS * radiusK;
     ring.forEach((node, i) => {
       const angle = (2 * Math.PI * i) / n - Math.PI / 2;
       map.set(node.id, {
-        x: CX + RADIUS * Math.cos(angle),
-        y: CY + RADIUS * Math.sin(angle),
+        x: CX + radius * Math.cos(angle),
+        y: CY + radius * Math.sin(angle),
       });
     });
     if (rootId && nodes.some((x) => x.id === rootId)) {
       map.set(rootId, { x: CX, y: CY });
     }
     return { map, ordered: nodes };
-  }, [nodes, rootId]);
+  }, [nodes, rootId, radiusK]);
+
+  // Selection emphasis: the selected node and its 1-hop neighbors stay at
+  // full opacity, everything else dims.
+  const emphasis = useMemo(() => {
+    if (!selectedId) return null;
+    const set = new Set<string>([selectedId]);
+    for (const e of edges) {
+      if (e.source_id === selectedId) set.add(e.target_id);
+      if (e.target_id === selectedId) set.add(e.source_id);
+    }
+    return set;
+  }, [selectedId, edges]);
+
+  const k = view.k;
+  // Counter-scaled label sizes: on-screen font stays within FONT_MIN..FONT_MAX
+  // regardless of zoom; the halo stroke (3px on screen) scales with the text.
+  const nodeFont = clamp(12 / k, FONT_MIN / k, FONT_MAX / k);
+  const nodeStroke = clamp(2 / k, 2 / FONT_MAX, 2 / FONT_MIN);
+  const edgeFont = clamp(9 / k, 7 / k, 11 / k);
+  const edgeStroke = clamp(3 / k, 3 / FONT_MAX, 3 / FONT_MIN);
+  const labelFor = (node: NodeDto): string =>
+    truncate(k > 1.5 ? node.qualified_name : node.name);
 
   return (
     <div className="panel center-map" aria-label="Graph map">
@@ -110,13 +259,63 @@ export function CenterMap({
           )
         )}
         {loading && <span className="hint">{t("map.loading")}</span>}
+        <span className="map-controls" title={t("map.zoomTitle")}>
+          <button
+            className="btn"
+            onClick={() => zoomBy(1 / K_STEP)}
+            title={t("map.zoomOut")}
+            aria-label={t("map.zoomOut")}
+            data-testid="map-zoom-out"
+          >
+            −
+          </button>
+          <span className="map-zoom-value mono">{Math.round(k * 100)}%</span>
+          <button
+            className="btn"
+            onClick={() => zoomBy(K_STEP)}
+            title={t("map.zoomIn")}
+            aria-label={t("map.zoomIn")}
+            data-testid="map-zoom-in"
+          >
+            +
+          </button>
+          <button
+            className="btn"
+            onClick={() => setView(IDLE_VIEW)}
+            title={t("map.zoomReset")}
+            aria-label={t("map.zoomReset")}
+            data-testid="map-zoom-reset"
+          >
+            ⟲
+          </button>
+          <label className="map-radius" title={t("map.radiusTitle")}>
+            {t("map.radius")}
+            <input
+              type="range"
+              min={R_MIN}
+              max={R_MAX}
+              step={0.05}
+              value={radiusK}
+              onChange={(e) => setRadiusK(Number(e.target.value))}
+              aria-label={t("map.radiusTitle")}
+              data-testid="map-radius"
+            />
+            <span className="mono">{radiusK.toFixed(2)}×</span>
+          </label>
+        </span>
       </div>
       <svg
+        ref={svgRef}
+        className={`map-svg${panning ? " map-panning" : ""}`}
         viewBox={`0 0 ${W} ${H}`}
         width="100%"
         height="100%"
         role="img"
         aria-label={t("map.aria")}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={endPan}
+        onPointerCancel={endPan}
       >
         <defs>
           <marker
@@ -132,89 +331,119 @@ export function CenterMap({
           </marker>
         </defs>
 
-        {edges.map((edge) => {
-          const a = positions.map.get(edge.source_id);
-          const b = positions.map.get(edge.target_id);
-          if (!a || !b) return null;
-          const touches =
-            edge.source_id === selectedId || edge.target_id === selectedId;
-          const color = EDGE_COLORS[edge.edge_type] ?? DEFAULT_EDGE_COLOR;
-          // Shorten the line so the arrowhead lands at the circle border.
-          const dx = b.x - a.x;
-          const dy = b.y - a.y;
-          const len = Math.hypot(dx, dy) || 1;
-          const r = 16;
-          const x2 = b.x - (dx / len) * r;
-          const y2 = b.y - (dy / len) * r;
-          return (
-            <g key={edge.id}>
-              <line
-                x1={a.x}
-                y1={a.y}
-                x2={x2}
-                y2={y2}
-                stroke={color}
-                strokeOpacity={touches ? 1 : 0.55}
-                strokeWidth={touches ? 2.2 : 1.2}
-                strokeDasharray={edge.edge_type === "TESTS" ? "5 4" : undefined}
-                markerEnd="url(#arrow)"
-              />
-              <text
-                x={(a.x + b.x) / 2}
-                y={(a.y + b.y) / 2 - 5}
-                className="edge-label"
-                textAnchor="middle"
-              >
-                {t(EDGE_LABEL_KEY[edge.edge_type] ?? "legend.other")}
-              </text>
-            </g>
-          );
-        })}
+        {/* Everything that pans/zooms lives in this transformed group;
+            node coordinates themselves are never mutated. */}
+        <g transform={`translate(${view.x} ${view.y}) scale(${k})`}>
+          {edges.map((edge) => {
+            const a = positions.map.get(edge.source_id);
+            const b = positions.map.get(edge.target_id);
+            if (!a || !b) return null;
+            const touches =
+              edge.source_id === selectedId || edge.target_id === selectedId;
+            const dimmed = emphasis
+              ? !(emphasis.has(edge.source_id) && emphasis.has(edge.target_id))
+              : false;
+            const color = EDGE_COLORS[edge.edge_type] ?? DEFAULT_EDGE_COLOR;
+            // Shorten the line so the arrowhead lands at the circle border.
+            const dx = b.x - a.x;
+            const dy = b.y - a.y;
+            const len = Math.hypot(dx, dy) || 1;
+            const r = 16;
+            const x2 = b.x - (dx / len) * r;
+            const y2 = b.y - (dy / len) * r;
+            return (
+              <g key={edge.id} opacity={dimmed ? 0.3 : 1}>
+                <line
+                  x1={a.x}
+                  y1={a.y}
+                  x2={x2}
+                  y2={y2}
+                  stroke={color}
+                  strokeOpacity={touches ? 1 : 0.55}
+                  strokeWidth={(touches ? 2.2 : 1.2) / Math.sqrt(k)}
+                  strokeDasharray={
+                    edge.edge_type === "TESTS" ? "5 4" : undefined
+                  }
+                  markerEnd="url(#arrow)"
+                />
+                <text
+                  x={(a.x + b.x) / 2}
+                  y={(a.y + b.y) / 2 - 5}
+                  className="edge-label"
+                  textAnchor="middle"
+                  fontSize={edgeFont}
+                  strokeWidth={edgeStroke}
+                >
+                  {t(EDGE_LABEL_KEY[edge.edge_type] ?? "legend.other")}
+                </text>
+              </g>
+            );
+          })}
 
-        {positions.ordered.map((node) => {
-          const p = positions.map.get(node.id);
-          if (!p) return null;
-          const selected = node.id === selectedId;
-          const isRoot = node.id === rootId;
-          const color = KIND_COLORS[node.kind] ?? DEFAULT_COLOR;
-          const r = isRoot ? 17 : 13;
-          return (
-            <g
-              key={node.id}
-              className="node"
-              onClick={() => onSelect(node.id)}
-              role="button"
-              aria-label={node.qualified_name}
-            >
-              {(selected || isRoot) && (
+          {positions.ordered.map((node) => {
+            const p = positions.map.get(node.id);
+            if (!p) return null;
+            const selected = node.id === selectedId;
+            const isRoot = node.id === rootId;
+            const dim = emphasis ? !emphasis.has(node.id) : false;
+            const color = KIND_COLORS[node.kind] ?? DEFAULT_COLOR;
+            const r = isRoot ? 17 : 13;
+            const label = labelFor(node);
+            return (
+              <g
+                key={node.id}
+                className="node"
+                onClick={() => {
+                  // Ignore the click that ends a background pan gesture.
+                  if (panMovedRef.current) return;
+                  onSelect(node.id);
+                }}
+                role="button"
+                aria-label={node.qualified_name}
+                opacity={dim ? 0.35 : 1}
+              >
+                {(selected || isRoot) && (
+                  <circle
+                    cx={p.x}
+                    cy={p.y}
+                    r={r + 7}
+                    fill="none"
+                    stroke={isRoot ? "#f0883e" : "#58a6ff"}
+                    strokeWidth={2 / Math.sqrt(k)}
+                    strokeDasharray={isRoot && !selected ? "3 3" : undefined}
+                  />
+                )}
                 <circle
                   cx={p.x}
                   cy={p.y}
-                  r={r + 7}
-                  fill="none"
-                  stroke={isRoot ? "#f0883e" : "#58a6ff"}
-                  strokeWidth={2}
-                  strokeDasharray={isRoot && !selected ? "3 3" : undefined}
+                  r={r}
+                  fill={color}
+                  fillOpacity={selected || isRoot ? 1 : 0.75}
+                  stroke="#0e1116"
+                  strokeWidth={2 / Math.sqrt(k)}
                 />
-              )}
-              <circle
-                cx={p.x}
-                cy={p.y}
-                r={r}
-                fill={color}
-                fillOpacity={selected || isRoot ? 1 : 0.75}
-                stroke="#0e1116"
-                strokeWidth={2}
-              />
-              <text x={p.x} y={p.y + r + 17} textAnchor="middle" className="node-label">
-                {node.name}
-              </text>
-            </g>
-          );
-        })}
+                <text
+                  x={p.x}
+                  y={p.y + r + 17}
+                  textAnchor="middle"
+                  className="node-label"
+                  fontSize={nodeFont}
+                  strokeWidth={nodeStroke}
+                >
+                  <title>{node.qualified_name}</title>
+                  {label}
+                </text>
+              </g>
+            );
+          })}
+        </g>
 
-        {/* Legend */}
-        <g transform={`translate(14 ${H - 16 - LEGEND_KEYS.length * 18})`} aria-label={t("map.legend")}>
+        {/* Legend — outside the transform so it never pans under the nodes;
+            the background plate keeps it from overlapping the graph. */}
+        <g
+          transform={`translate(14 ${H - 16 - LEGEND_KEYS.length * 18})`}
+          aria-label={t("map.legend")}
+        >
           <rect
             x={-6}
             y={-14}
@@ -222,7 +451,7 @@ export function CenterMap({
             height={LEGEND_KEYS.length * 18 + 10}
             rx={6}
             fill="#161b22"
-            fillOpacity={0.85}
+            fillOpacity={0.92}
             stroke="#21262d"
           />
           {LEGEND_KEYS.map((l, i) => (
@@ -243,8 +472,10 @@ export function CenterMap({
           ))}
         </g>
       </svg>
-      {nodes.length === 0 && (
+      {nodes.length === 0 ? (
         <div className="hint map-hint">{t("map.empty")}</div>
+      ) : (
+        <div className="hint map-panhint">{t("map.panHint")}</div>
       )}
     </div>
   );

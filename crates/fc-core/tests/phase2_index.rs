@@ -72,6 +72,15 @@ fn fixture_ws(dir: &Path) {
 
 fn setup(dir: &Path) -> (Connection, String) {
     let conn = storage::open_db_memory().unwrap();
+    // Phase 2 exercises the AST pipeline: opt in (contract v3 default is off).
+    storage::set_settings(
+        &conn,
+        &fc_core::contract::AppSettings {
+            ast_index: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let info = commands::open_workspace(&conn, dir.to_str().unwrap()).unwrap();
     (conn, info.workspace_id)
 }

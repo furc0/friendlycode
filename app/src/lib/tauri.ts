@@ -5,6 +5,7 @@
 
 import {
   CONTRACT_VERSION,
+  type AppSettings,
   type ChildrenQuery,
   type EdgeDto,
   type EdgeType,
@@ -558,6 +559,26 @@ function mockGetSourceSnippet(query: SourceSnippetQuery): SourceSnippet {
   };
 }
 
+// ---------------------------------------------------------------------------
+// App settings (contract v3): in-memory state for mock mode
+// ---------------------------------------------------------------------------
+
+const mockSettings: AppSettings = {
+  contract_version: CONTRACT_VERSION,
+  ast_index: false,
+  auto_refresh: true,
+};
+
+function mockGetSettings(): AppSettings {
+  return { ...mockSettings, contract_version: CONTRACT_VERSION };
+}
+
+function mockSetSettings(next: Partial<AppSettings>): AppSettings {
+  if (typeof next.ast_index === "boolean") mockSettings.ast_index = next.ast_index;
+  if (typeof next.auto_refresh === "boolean") mockSettings.auto_refresh = next.auto_refresh;
+  return mockGetSettings();
+}
+
 async function mockInvoke(
   cmd: string,
   args?: Record<string, unknown>,
@@ -622,6 +643,12 @@ async function mockInvoke(
         node_id: typeof q?.node_id === "string" ? q.node_id : "",
         limit: typeof q?.limit === "number" ? q.limit : 20,
       });
+    }
+    case "get_settings":
+      return mockGetSettings();
+    case "set_settings": {
+      const q = (args?.settings ?? args) as unknown as Partial<AppSettings>;
+      return mockSetSettings(q ?? {});
     }
     case "get_source_snippet": {
       const q = (args?.query ?? args) as unknown as Partial<SourceSnippetQuery>;

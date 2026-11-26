@@ -829,3 +829,123 @@ body {
   margin-top: 12px;
 }
 
+/* Header setting toggles --------------------------------------------------- */
+
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  background: var(--bg);
+  border: 1px solid var(--panel-border);
+  border-radius: 6px;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-family: var(--sans);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.toggle:hover {
+  border-color: var(--accent);
+}
+
+.toggle-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  flex: 0 0 auto;
+}
+
+.toggle[aria-pressed="true"] {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.toggle[aria-pressed="true"] .toggle-dot {
+  background: var(--green);
+  box-shadow: 0 0 6px rgba(63, 185, 80, 0.6);
+}
+
+/* Map zoom / radius controls ----------------------------------------------- */
+
+.map-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.map-controls .btn {
+  padding: 3px 8px;
+  min-width: 24px;
+}
+
+.map-zoom-value {
+  font-size: 10px;
+  color: var(--text-dim);
+  min-width: 34px;
+  text-align: center;
+}
+
+.map-radius {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 10px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.map-radius input[type="range"] {
+  width: 90px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.center-map svg.map-svg {
+  cursor: grab;
+  touch-action: none;
+}
+
+.center-map svg.map-svg.map-panning {
+  cursor: grabbing;
+}
+
+.map-panhint {
+  position: absolute;
+  right: 10px;
+  bottom: 6px;
+  font-size: 10px;
+  color: var(--text-dim);
+  pointer-events: none;
+  background: rgba(22, 27, 34, 0.8);
+  padding: 2px 8px;
+  border-radius: 6px;
+}
+
+/* Text halo: labels stay readable over edges/nodes. Stroke width is set
+   inline per element (3 / zoom) so the halo scales with counter-scaled text. */
+.node-label,
+.edge-label {
+  paint-order: stroke;
+  stroke: var(--bg);
+  stroke-linejoin: round;
+}
+
+/* File-tree highlight for files related to the selected symbol ------------- */
+
+.tree-file-hl {
+  background: rgba(88, 166, 255, 0.16);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.tree-file-hl:hover:not(:disabled) {
+  background: rgba(88, 166, 255, 0.26);
+}
+
+.tree-symbol-hl {
+  background: rgba(210, 168, 255, 0.12);
+}
+

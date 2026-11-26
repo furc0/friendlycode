@@ -73,6 +73,15 @@ fn fixture_ws(dir: &Path) {
 
 fn setup(dir: &Path) -> (Connection, String) {
     let conn = storage::open_db_memory().unwrap();
+    // Phase 3 navigates symbol graphs: opt into AST indexing (v3 default is off).
+    storage::set_settings(
+        &conn,
+        &fc_core::contract::AppSettings {
+            ast_index: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let info = commands::open_workspace(&conn, dir.to_str().unwrap()).unwrap();
     (conn, info.workspace_id)
 }

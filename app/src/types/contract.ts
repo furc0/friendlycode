@@ -1,11 +1,11 @@
-// Hand-maintained mirror of crates/fc-core/src/contract.rs — keep in sync. CONTRACT_VERSION = 2
+// Hand-maintained mirror of crates/fc-core/src/contract.rs — keep in sync. CONTRACT_VERSION = 3
 //
 // Rules (docs/architecture/data-model.md):
 // - Every DTO is `snake_case` on the wire and carries `contract_version`.
 // - Identity is a UUID string derived from a canonical key, never a path+line.
 // - Facts (source-derived) and assertions (semantic) keep separate status enums.
 
-export const CONTRACT_VERSION = 2;
+export const CONTRACT_VERSION = 3;
 
 /** Marker for DTOs that must embed the contract version. */
 export interface Versioned {
@@ -198,6 +198,21 @@ export interface NodeDetailQuery extends Versioned {
 
 export interface SourceSnippetQuery extends Versioned {
   node_id: string;
+}
+
+// ---------------------------------------------------------------------------
+// App settings (contract v3)
+// ---------------------------------------------------------------------------
+
+/**
+ * App-level settings persisted in the `app_settings` KV table.
+ * Defaults: ast_index=false (file-only index), auto_refresh=true (watcher).
+ */
+export interface AppSettings extends Versioned {
+  /** When false, indexing stores only file nodes (no symbols/edges). */
+  ast_index: boolean;
+  /** When true, a file-watcher triggers incremental rescans on disk edits. */
+  auto_refresh: boolean;
 }
 
 // ---------------------------------------------------------------------------

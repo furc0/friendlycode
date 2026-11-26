@@ -73,13 +73,13 @@ for (const e of ['NodeKind', 'FactState', 'VerificationState', 'Origin', 'EdgeTy
 }
 
 // --- structs mirrored -------------------------------------------------------
-for (const s of ['SourceRange', 'EvidenceDto', 'NodeDto', 'EdgeDto', 'OpenWorkspace', 'SearchQuery', 'NeighborhoodQuery', 'ListFilesQuery', 'ChildrenQuery', 'NodeDetailQuery', 'SourceSnippetQuery', 'FileEntry', 'NodeDetail', 'EditorTarget', 'SourceSnippet', 'WorkspaceInfo', 'SearchHit', 'Neighborhood', 'IndexEvent']) {
+for (const s of ['SourceRange', 'EvidenceDto', 'NodeDto', 'EdgeDto', 'OpenWorkspace', 'SearchQuery', 'NeighborhoodQuery', 'ListFilesQuery', 'ChildrenQuery', 'NodeDetailQuery', 'SourceSnippetQuery', 'FileEntry', 'NodeDetail', 'EditorTarget', 'SourceSnippet', 'WorkspaceInfo', 'SearchHit', 'Neighborhood', 'IndexEvent', 'AppSettings']) {
   ok(rs.includes(`pub struct ${s}`) || rs.includes(`pub enum ${s}`), `rust ${s} missing`);
   ok(ts.includes(s), `ts mirror of ${s} missing`);
 }
 
 // --- snake_case fields on the wire -----------------------------------------
-for (const f of ['contract_version', 'qualified_name', 'workspace_id', 'file_id', 'parent_id', 'source_range', 'content_hash', 'extractor_version', 'lifecycle_state', 'created_at', 'updated_at']) {
+for (const f of ['contract_version', 'qualified_name', 'workspace_id', 'file_id', 'parent_id', 'source_range', 'content_hash', 'extractor_version', 'lifecycle_state', 'created_at', 'updated_at', 'ast_index', 'auto_refresh']) {
   ok(ts.includes(f), `ts field ${f} missing (snake_case wire format)`);
 }
 
@@ -110,7 +110,7 @@ for (const comp of ['LeftPanel', 'CenterMap', 'RightPanel', 'BottomPanel']) {
 
 // --- tauri mock commands ----------------------------------------------------
 const bridge = read('src/lib/tauri.ts');
-for (const cmd of ['open_workspace', 'scan_workspace', 'search_nodes', 'get_neighborhood', 'list_files', 'list_children', 'get_node_detail', 'get_source_snippet']) {
+for (const cmd of ['open_workspace', 'scan_workspace', 'search_nodes', 'get_neighborhood', 'list_files', 'list_children', 'get_node_detail', 'get_source_snippet', 'get_settings', 'set_settings']) {
   ok(bridge.includes(cmd), `mock bridge missing command '${cmd}'`);
 }
 

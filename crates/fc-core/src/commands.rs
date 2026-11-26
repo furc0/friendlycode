@@ -5,7 +5,8 @@
 use rusqlite::Connection;
 
 use crate::contract::{
-    EditorTarget, IndexEvent, Neighborhood, NodeDetail, SearchHit, SourceSnippet, WorkspaceInfo,
+    AppSettings, EditorTarget, IndexEvent, Neighborhood, NodeDetail, SearchHit, SourceSnippet,
+    WorkspaceInfo,
 };
 use crate::error::CoreError;
 use crate::ignore::IgnoreRules;
@@ -36,7 +37,22 @@ pub fn open_workspace(conn: &Connection, path: &str) -> Result<WorkspaceInfo, Co
     Ok(info)
 }
 
-/// Full/incremental index run with progress events.
+/// Read persisted app settings (defaults when nothing stored yet).
+pub fn get_settings(conn: &Connection) -> Result<AppSettings, CoreError> {
+    storage::get_settings(conn)
+}
+
+/// Persist app settings and return the applied values (with the current
+/// contract version stamped).
+pub fn set_settings(conn: &Connection, settings: AppSettings) -> Result<AppSettings, CoreError> {
+    storage::set_settings(conn, &settings)?;
+    // Return what was actually applied (re-read: canonical source of truth).
+    storage::get_settings(conn)
+}
+
+/// Full/incremental index run with progress events. The AST-indexing toggle
+/// is read from the persisted settings: with `ast_index=false` only file
+/// nodes are maintained and existing symbol facts are tombstoned.
 pub fn scan_workspace(
     conn: &Connection,
     path: &str,
@@ -46,7 +62,8 @@ pub fn scan_workspace(
     let root = WorkspaceRoot::open(path)?;
     let rules = IgnoreRules::with_defaults(ignore_extra);
     let registry = Registry::default();
-    index_workspace(conn, &root, &rules, &registry, emit)
+    let ast_enabled = storage::get_settings(conn)?.ast_index;
+    index_workspace(conn, &root, &rules, &registry, ast_enabled, emit)
 }
 
 pub fn search(

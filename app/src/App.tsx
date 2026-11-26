@@ -11,6 +11,21 @@ import {
 } from "./types/contract";
 
 type Overview = { nodes: NodeDto[]; edges: EdgeDto[]; truncated: boolean };
+
+/**
+ * App settings (contract v3 AppSettings). The type lives here until the
+ * backend agent lands it in contract.ts — the UI must build against both.
+ */
+interface AppSettings {
+  contract_version: number;
+  ast_index: boolean;
+  auto_refresh: boolean;
+}
+const DEFAULT_SETTINGS: AppSettings = {
+  contract_version: CONTRACT_VERSION,
+  ast_index: false,
+  auto_refresh: true,
+};
 import { invoke, isTauri, listenIndexEvent, MOCK_EDGES, MOCK_NODES } from "./lib/tauri";
 import { useI18n } from "./lib/i18n";
 import { LeftPanel } from "./components/LeftPanel";
@@ -40,7 +55,14 @@ export default function App() {
   const [neighborhoodError, setNeighborhoodError] = useState<string | null>(null);
   const [events, setEvents] = useState<TimedEvent[]>([]);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  // Files related to the selected symbol (its file + incoming/outgoing
+  // endpoints' files) — drives the highlight/branch expansion in LeftPanel.
+  const [focusFileIds, setFocusFileIds] = useState<string[]>([]);
   const timers = useRef<number[]>([]);
+  // Latest selection/mode for the auto-refresh reload (avoids stale closures).
+  const selectedRef = useRef<string | null>(null);
+  selectedRef.current = selectedId;
 
   const pushEvent = useCallback((event: IndexEvent) => {
     setEvents((prev) => [...prev, { event, at: Date.now() }]);
@@ -94,6 +116,38 @@ export default function App() {
       // empty until the user selects a node (neighborhood still works).
     }
   }, []);
+
+  /** Reload the current view (overview or the selected node's neighborhood)
+   *  in place — used by auto-refresh; pan/zoom and other state survive. */
+  const reloadGraph = useCallback(async () => {
+    const sel = selectedRef.current;
+    if (modeRef.current === "neighborhood" && sel) {
+      const req: NeighborhoodQuery = {
+        contract_version: CONTRACT_VERSION,
+        node_id: sel,
+        depth: 2,
+        edge_types: [],
+        limit: 100,
+      };
+      try {
+        const nb = await invoke<Neighborhood>("get_neighborhood", { query: req });
+        setNodes((prev) => {
+          const byId = new Map(prev.map((n) => [n.id, n]));
+          for (const n of nb.nodes) byId.set(n.id, n);
+          return [...byId.values()];
+        });
+        setEdges((prev) => {
+          const byId = new Map(prev.map((e) => [e.id, e]));
+          for (const e of nb.edges) byId.set(e.id, e);
+          return [...byId.values()];
+        });
+      } catch {
+        /* keep the stale view if the refresh failed */
+      }
+    } else {
+      await loadOverview();
+    }
+  }, [loadOverview]);
 
   /** Open a workspace at `path` and run an (incremental) index scan. */
   const openAndScan = useCallback(
@@ -195,6 +249,133 @@ export default function App() {
     if (isTauri()) void listenIndexEvent((ev) => pushEvent(ev as IndexEvent));
   }, [pushEvent]);
 
+  // Load persisted settings (contract v3). Older backends without the
+  // command keep the UI working via the defaults fallback.
+  useEffect(() => {
+    let cancelled = false;
+    invoke<AppSettings>("get_settings")
+      .then((s) => {
+        if (!cancelled && s && typeof s.ast_index === "boolean") {
+          setSettings({
+            contract_version: s.contract_version ?? CONTRACT_VERSION,
+            ast_index: s.ast_index,
+            auto_refresh: typeof s.auto_refresh === "boolean" ? s.auto_refresh : true,
+          });
+        }
+      })
+      .catch(() => {
+        /* command not implemented yet — defaults stand */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Auto-refresh: the shell emits "index://updated" after re-indexing;
+  // reload the map in place (no pan/zoom or selection reset). Mock mode
+  // has no event bus, so nothing is subscribed there.
+  const reloadRef = useRef(reloadGraph);
+  reloadRef.current = reloadGraph;
+  const autoRefresh = settings.auto_refresh;
+  useEffect(() => {
+    if (!isTauri() || !autoRefresh) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    const listen = window.__TAURI__?.event?.listen;
+    if (!listen) return;
+    void listen("index://updated", () => {
+      if (!cancelled) void reloadRef.current();
+    })
+      .then((u) => {
+        if (typeof u === "function") unlisten = u as () => void;
+      })
+      .catch(() => {
+        /* event API unavailable — auto-refresh silently off */
+      });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [autoRefresh]);
+
+  /** Persist a settings change, then refresh the graph; AST toggle rescans. */
+  const setSetting = useCallback(
+    async (key: "ast_index" | "auto_refresh") => {
+      const next: AppSettings = { ...settings, [key]: !settings[key] };
+      setSettings(next);
+      try {
+        await invoke("set_settings", { settings: next });
+      } catch {
+        /* backend without settings support — local state only */
+      }
+      if (key === "ast_index" && workspace) {
+        // Changing AST indexing invalidates the graph: rescan (the event
+        // stream in the bottom panel follows automatically) and reload.
+        await openAndScan(workspace.root);
+      } else {
+        await reloadGraph();
+      }
+    },
+    [settings, workspace, openAndScan, reloadGraph],
+  );
+
+  // Files related to the selected symbol: its own file plus the files of
+  // every incoming/outgoing edge endpoint (via evidence and endpoint ids).
+  useEffect(() => {
+    if (!selectedId) {
+      setFocusFileIds([]);
+      return;
+    }
+    let cancelled = false;
+    invoke<import("./types/contract").NodeDetail>("get_node_detail", {
+      query: {
+        contract_version: CONTRACT_VERSION,
+        node_id: selectedId,
+        limit: 50,
+      },
+    })
+      .then(async (d) => {
+        if (cancelled) return;
+        const ids = new Set<string>();
+        if (d.node.file_id) ids.add(d.node.file_id);
+        if (d.file) ids.add(d.file.id);
+        const endpoints = new Set<string>();
+        for (const e of [...d.incoming, ...d.outgoing]) {
+          ids.add(e.source_id);
+          ids.add(e.target_id);
+          for (const ev of e.evidence) if (ev.file_id) ids.add(ev.file_id);
+          if (e.source_id !== selectedId) endpoints.add(e.source_id);
+          if (e.target_id !== selectedId) endpoints.add(e.target_id);
+        }
+        // Resolve the endpoint symbols' own files (caller/callee files),
+        // capped so a hub node doesn't fan out into dozens of requests.
+        const detailOf = (id: string) =>
+          invoke<import("./types/contract").NodeDetail>("get_node_detail", {
+            query: {
+              contract_version: CONTRACT_VERSION,
+              node_id: id,
+              limit: 1,
+            },
+          }).catch(() => null);
+        const subs = await Promise.all(
+          [...endpoints].slice(0, 12).map((id) => detailOf(id)),
+        );
+        if (cancelled) return;
+        for (const sub of subs) {
+          if (!sub) continue;
+          if (sub.node.file_id) ids.add(sub.node.file_id);
+          if (sub.file) ids.add(sub.file.id);
+        }
+        setFocusFileIds([...ids]);
+      })
+      .catch(() => {
+        if (!cancelled) setFocusFileIds([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedId]);
+
   const selectNode = useCallback((id: string) => {
     setSelectedId(id);
     setNeighborhoodBusy(true);
@@ -237,6 +418,18 @@ export default function App() {
       .finally(() => {
         if (reqId === nbReqRef.current) setNeighborhoodBusy(false);
       });
+  }, []);
+
+  // QA/deep-link: ?node=<id> preselects a symbol once the app is mounted
+  // (also handy for humans sharing a link to a symbol).
+  useEffect(() => {
+    const pre =
+      typeof window !== "undefined"
+        ? new URLSearchParams(window.location.search).get("node")
+        : null;
+    if (pre) selectNode(pre);
+    // Deep link applies once per app lifetime.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const resetGraph = useCallback(() => {
@@ -340,6 +533,26 @@ export default function App() {
             {t("header.help")}
           </button>
           <button
+            className="btn toggle"
+            onClick={() => void setSetting("ast_index")}
+            aria-pressed={settings.ast_index}
+            title={t("header.astTitle")}
+            data-testid="toggle-ast"
+          >
+            <span className="toggle-dot" aria-hidden="true" />
+            {t("header.astToggle")}
+          </button>
+          <button
+            className="btn toggle"
+            onClick={() => void setSetting("auto_refresh")}
+            aria-pressed={settings.auto_refresh}
+            title={t("header.autoRefreshTitle")}
+            data-testid="toggle-autorefresh"
+          >
+            <span className="toggle-dot" aria-hidden="true" />
+            {t("header.autoRefresh")}
+          </button>
+          <button
             className="btn btn-lang"
             onClick={toggle}
             title={t("header.langTitle")}
@@ -354,6 +567,14 @@ export default function App() {
         <LeftPanel
           workspaceId={workspace?.workspace_id ?? null}
           onSelect={(node: NodeDto) => selectNode(node.id)}
+          initialTab={
+            typeof window !== "undefined" &&
+            new URLSearchParams(window.location.search).get("tab") === "files"
+              ? "files"
+              : "search"
+          }
+          focusNodeId={selectedId}
+          focusFileIds={focusFileIds}
         />
         {welcome ? (
           <div className="panel welcome" aria-label="Welcome">
