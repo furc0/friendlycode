@@ -9,6 +9,8 @@ import {
   type OpenWorkspace,
   type WorkspaceInfo,
 } from "./types/contract";
+
+type Overview = { nodes: NodeDto[]; edges: EdgeDto[]; truncated: boolean };
 import { invoke, isTauri, listenIndexEvent, MOCK_EDGES, MOCK_NODES } from "./lib/tauri";
 import { LeftPanel } from "./components/LeftPanel";
 import { CenterMap } from "./components/CenterMap";
@@ -77,6 +79,19 @@ export default function App() {
     [pushEvent],
   );
 
+  /** Load the workspace graph overview into the map (real shell mode). */
+  const loadOverview = useCallback(async () => {
+    try {
+      const ov = await invoke<Overview>("get_graph_overview", { limit: 80 });
+      modeRef.current = "full";
+      setNodes(ov.nodes);
+      setEdges(ov.edges);
+    } catch {
+      // Overview is a convenience view: on failure the map simply stays
+      // empty until the user selects a node (neighborhood still works).
+    }
+  }, []);
+
   /** Open a workspace at `path` and run an (incremental) index scan. */
   const openAndScan = useCallback(
     async (path: string) => {
@@ -101,16 +116,18 @@ export default function App() {
           setNodes(MOCK_NODES);
           setEdges(MOCK_EDGES);
           replayMockEvents(info.workspace_id, files, started);
+        } else {
+          // Real mode: fill the map with the graph overview right away —
+          // an empty canvas after a scan looked like a broken app.
+          await loadOverview();
         }
-        // Real mode: genuine index-event stream already fed the bottom
-        // panel via listenIndexEvent; the graph fills on first selection.
       } catch (err) {
         setScanError(err instanceof Error ? err.message : String(err));
       } finally {
         setScanning(false);
       }
     },
-    [replayMockEvents],
+    [replayMockEvents, loadOverview],
   );
 
   /** Native folder picker (mock mode returns the demo path instantly). */
@@ -230,8 +247,9 @@ export default function App() {
     } else {
       setNodes([]);
       setEdges([]);
+      void loadOverview();
     }
-  }, []);
+  }, [loadOverview]);
 
   // Keyboard shortcut: R resets the graph (when not typing in an input).
   useEffect(() => {

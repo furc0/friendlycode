@@ -436,6 +436,125 @@ pub fn search_nodes(
 // Edges & evidence
 // ---------------------------------------------------------------------------
 
+/// Rank non-file nodes of a workspace by edge degree (most connected first).
+/// `exclude_structural` drops DEFINES/CONTAINS from the count so the overview
+/// highlights semantic relations (CALLS/TESTS/...). Returns at most
+/// `limit + 1` ids — the caller uses the extra row as the `truncated` flag.
+fn top_node_ids(
+    conn: &Connection,
+    workspace_id: &str,
+    limit: u32,
+    exclude_structural: bool,
+) -> Result<Vec<String>, CoreError> {
+    let structural = if exclude_structural {
+        "AND e.edge_type NOT IN ('DEFINES','CONTAINS')"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT n.id
+         FROM nodes n
+         JOIN edges e ON (e.source_id = n.id OR e.target_id = n.id)
+         JOIN nodes s ON s.id = e.source_id AND s.lifecycle_state != 'removed'
+         JOIN nodes t ON t.id = e.target_id AND t.lifecycle_state != 'removed'
+         WHERE n.workspace_id = ?1
+           AND n.lifecycle_state != 'removed'
+           AND n.kind != 'file'
+           AND e.fact_state != 'removed'
+           {structural}
+         GROUP BY n.id
+         ORDER BY COUNT(e.id) DESC, n.name, n.id
+         LIMIT ?2"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params![workspace_id, (limit as u64) + 1], |r| {
+            r.get::<_, String>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Workspace graph overview for the map's initial view: the top `limit`
+/// most-connected non-file nodes and the (non-structural) edges between
+/// them. `truncated` = more candidates existed beyond `limit`.
+pub fn graph_overview(
+    conn: &Connection,
+    workspace_id: &str,
+    limit: u32,
+) -> Result<(Vec<NodeDto>, Vec<EdgeDto>, bool), CoreError> {
+    let limit = if limit == 0 { 60 } else { limit.min(500) };
+    let mut ids = top_node_ids(conn, workspace_id, limit, true)?;
+    let mut truncated = ids.len() as u32 > limit;
+    if ids.len() as u32 > limit {
+        ids.truncate(limit as usize);
+    }
+    // No semantic edges at all: fall back to any edges so the map still
+    // shows something meaningful (e.g. a freshly indexed file-only graph).
+    if ids.is_empty() {
+        ids = top_node_ids(conn, workspace_id, limit, false)?;
+        truncated = ids.len() as u32 > limit;
+        if ids.len() as u32 > limit {
+            ids.truncate(limit as usize);
+        }
+    }
+    if ids.is_empty() {
+        return Ok((Vec::new(), Vec::new(), false));
+    }
+
+    let mut nodes = Vec::with_capacity(ids.len());
+    for id in &ids {
+        if let Some(n) = get_node(conn, id)? {
+            nodes.push(n);
+        }
+    }
+
+    // Edges whose BOTH endpoints are in the selection. Placeholders are
+    // purely positional (?N = Nth bound value); the same id list is reused
+    // for both IN clauses, so no extra params are appended.
+    let ph: Vec<String> = (1..=ids.len()).map(|i| format!("?{i}")).collect();
+    let ph = ph.join(",");
+    let sql = format!(
+        "SELECT id, source_id, target_id, edge_type, origin, fact_state, verification,
+                extractor_version, created_at, updated_at
+         FROM edges
+         WHERE fact_state != 'removed'
+           AND edge_type NOT IN ('DEFINES','CONTAINS')
+           AND source_id IN ({ph}) AND target_id IN ({ph})
+         ORDER BY edge_type, source_id, id"
+    );
+    let vals: Vec<rusqlite::types::Value> =
+        ids.iter().map(|id| rusqlite::types::Value::Text(id.clone())).collect();
+    let mut stmt = conn.prepare(&sql)?;
+    let edges = stmt
+        .query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+            let et: String = r.get(3)?;
+            let org: String = r.get(4)?;
+            let fs: String = r.get(5)?;
+            let ver: Option<String> = r.get(6)?;
+            Ok(EdgeDto {
+                id: r.get(0)?,
+                source_id: r.get(1)?,
+                target_id: r.get(2)?,
+                edge_type: edge_type_from(&et),
+                origin: origin_from(&org),
+                fact_state: fact_state_from(&fs),
+                verification: ver.as_deref().map(|v| match v {
+                    "confirmed" => VerificationState::Confirmed,
+                    "rejected" => VerificationState::Rejected,
+                    "superseded" => VerificationState::Superseded,
+                    _ => VerificationState::Proposed,
+                }),
+                extractor_version: r.get(7)?,
+                evidence: Vec::new(),
+                created_at: r.get(8)?,
+                updated_at: r.get(9)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((nodes, edges, truncated))
+}
+
 #[cfg(test)]
 mod search_kind_tests {
     use super::*;
@@ -1124,5 +1243,59 @@ mod tests {
         assert_eq!(got.lifecycle_state, FactState::Removed);
         // Not searchable anymore.
         assert!(search_nodes(&conn, ws, "Old", &[], 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn graph_overview_ranks_by_degree_and_caps_limit() {
+        let conn = open_db_memory().unwrap();
+        let ws = "ws-ov";
+        upsert_workspace(
+            &conn,
+            &NewWorkspace { id: ws.into(), key: "/ov".into(), root_path: "C:/ov".into(), name: "ov".into() },
+        )
+        .unwrap();
+        upsert_file(&conn, "f1", ws, "src/ov.rs", "src/ov.rs", 10, "h1").unwrap();
+        // Empty workspace -> empty overview, no error.
+        let (n, e, t) = graph_overview(&conn, ws, 60).unwrap();
+        assert!(n.is_empty() && e.is_empty() && !t);
+
+        // hub <- a, hub <- b, hub -> c  => hub degree 3, others 1.
+        let mk = |name: &str| {
+            let mut nd = node(ws, name, name);
+            nd.file_id = Some("f1".into());
+            upsert_node(&conn, &nd).unwrap();
+            nd.id
+        };
+        let hub = mk("hub");
+        let a = mk("a");
+        let b = mk("b");
+        let c = mk("c");
+        upsert_parser_edge(&conn, ws, &a, &hub, EdgeType::Calls, "t").unwrap();
+        upsert_parser_edge(&conn, ws, &b, &hub, EdgeType::Calls, "t").unwrap();
+        upsert_parser_edge(&conn, ws, &hub, &c, EdgeType::Calls, "t").unwrap();
+
+        let (nodes, edges, truncated) = graph_overview(&conn, ws, 60).unwrap();
+        assert_eq!(nodes[0].name, "hub", "most connected first");
+        assert_eq!(nodes.len(), 4);
+        assert_eq!(edges.len(), 3, "all semantic edges between selected nodes");
+        assert!(!truncated);
+
+        // limit=2 -> top-2 by degree, truncated flag set, only the edges
+        // between the two selected endpoints are returned.
+        let (nodes2, edges2, truncated2) = graph_overview(&conn, ws, 2).unwrap();
+        assert_eq!(nodes2.len(), 2);
+        assert_eq!(nodes2[0].name, "hub");
+        assert!(truncated2);
+        assert!(edges2.iter().all(|ed| {
+            nodes2.iter().any(|n| n.id == ed.source_id)
+                && nodes2.iter().any(|n| n.id == ed.target_id)
+        }));
+
+        // A removed endpoint must not contribute to ranking.
+        let mut cn = node(ws, "c", "c");
+        cn.lifecycle_state = FactState::Removed;
+        upsert_node(&conn, &cn).unwrap();
+        let (nodes3, _, _) = graph_overview(&conn, ws, 60).unwrap();
+        assert!(!nodes3.iter().any(|n| n.name == "c"));
     }
 }

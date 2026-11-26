@@ -250,6 +250,42 @@ async fn scan_workspace(
     result
 }
 
+/// Initial map view after a scan: top connected nodes + edges between them.
+/// The UI sends `{ limit }` (tolerates `{ query: { limit } }` too).
+#[tauri::command(rename_all = "snake_case")]
+fn get_graph_overview(
+    limit: Option<u32>,
+    query: Option<GraphOverviewQuery>,
+    state: State<'_, AppState>,
+) -> Result<OverviewResult, String> {
+    let cur = require_current(&state)?;
+    let limit = limit
+        .or(query.as_ref().and_then(|q| q.limit))
+        .unwrap_or(80);
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    let (nodes, edges, truncated) =
+        commands::graph_overview(conn, &cur.workspace_id, limit).map_err(|e| e.to_string())?;
+    Ok(OverviewResult {
+        nodes,
+        edges,
+        truncated,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphOverviewQuery {
+    #[serde(alias = "limit", default)]
+    limit: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OverviewResult {
+    pub nodes: Vec<NodeDto>,
+    pub edges: Vec<fc_core::contract::EdgeDto>,
+    pub truncated: bool,
+}
+
 #[tauri::command]
 fn search_nodes(query: SearchQuery, state: State<'_, AppState>) -> Result<Vec<SearchHit>, String> {
     require_version("search_nodes", query.contract_version)?;
@@ -348,6 +384,7 @@ pub fn run() {
             scan_workspace,
             search_nodes,
             get_neighborhood,
+            get_graph_overview,
             list_files,
             list_children,
             get_node_detail,

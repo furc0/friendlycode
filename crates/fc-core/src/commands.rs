@@ -130,6 +130,15 @@ pub fn neighborhood(
     })
 }
 
+/// Initial map view: top connected nodes + edges between them.
+pub fn graph_overview(
+    conn: &Connection,
+    workspace_id: &str,
+    limit: u32,
+) -> Result<(Vec<crate::contract::NodeDto>, Vec<crate::contract::EdgeDto>, bool), CoreError> {
+    storage::graph_overview(conn, workspace_id, limit)
+}
+
 // ---------------------------------------------------------------------------
 // Phase 3 navigation commands
 // ---------------------------------------------------------------------------

@@ -584,6 +584,11 @@ async function mockInvoke(
       };
       return mockSearchNodes(search);
     }
+    case "get_graph_overview": {
+      // Real backend returns the top connected nodes; the mock answers with
+      // the whole demo graph (it is small enough to be the overview itself).
+      return { nodes: MOCK_NODES, edges: MOCK_EDGES, truncated: false };
+    }
     case "get_neighborhood": {
       const q = (args?.query ?? args) as unknown as NeighborhoodQuery;
       const nq: NeighborhoodQuery = {
