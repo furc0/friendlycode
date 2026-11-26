@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   CONTRACT_VERSION,
   type EdgeDto,
+  type FileEntry,
   type FileGraphResult,
   type IndexEvent,
   type Neighborhood,
@@ -35,6 +36,29 @@ import { BottomPanel, type TimedEvent } from "./components/BottomPanel";
 
 const WORKSPACE_PATH = "C:/mock/game";
 
+/** FileEntry -> map node: files live ON the map as clickable nodes, so the
+ *  user can pick a file by clicking it in the graph, not only in the tree. */
+function fileToNode(f: FileEntry): NodeDto {
+  return {
+    id: f.id,
+    kind: "file",
+    canonical_key: `file:${f.rel_path}`,
+    name: f.name,
+    qualified_name: f.rel_path,
+    workspace_id: f.workspace_id,
+    file_id: f.id,
+    parent_id: null,
+    language: f.language,
+    source_range: null,
+    signature: null,
+    content_hash: f.content_hash,
+    extractor_version: "file-0.1.0",
+    lifecycle_state: f.lifecycle_state,
+    created_at: f.updated_at,
+    updated_at: f.updated_at,
+  };
+}
+
 export default function App() {
   const { t, toggle } = useI18n();
   const [workspace, setWorkspace] = useState<WorkspaceInfo | null>(null);
@@ -61,6 +85,11 @@ export default function App() {
   const [parentOf, setParentOf] = useState<Map<string, string>>(
     () => new Map(),
   );
+  // Ids that belong to the base overview (ring nodes): when a branch is
+  // replaced they return to the ring instead of vanishing from the map.
+  const baseIdsRef = useRef<Set<string>>(new Set());
+  // Current workspace id for loadOverview (avoids stale closures).
+  const workspaceIdRef = useRef<string | null>(null);
   const [nodes, setNodes] = useState<NodeDto[]>([]);
   const [edges, setEdges] = useState<EdgeDto[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -127,12 +156,31 @@ export default function App() {
     [pushEvent],
   );
 
-  /** Load the workspace graph overview into the map (real shell mode). */
+  /** Load the workspace graph overview into the map (real shell mode).
+   *  File nodes are MERGED into the map as well: files must be visible and
+   *  clickable on the map itself, not only inside the left tree. */
   const loadOverview = useCallback(async () => {
     try {
       const ov = await invoke<Overview>("get_graph_overview", { limit: 80 });
       modeRef.current = "full";
-      setNodes(ov.nodes);
+      let merged = ov.nodes;
+      const wsId = workspaceIdRef.current;
+      if (wsId) {
+        try {
+          const files = await invoke<FileEntry[]>("list_files", {
+            query: { contract_version: CONTRACT_VERSION, workspace_id: wsId },
+          });
+          const byId = new Map(ov.nodes.map((n) => [n.id, n]));
+          for (const f of files) {
+            if (!byId.has(f.id)) byId.set(f.id, fileToNode(f));
+          }
+          merged = [...byId.values()];
+        } catch {
+          /* file list unavailable — overview nodes stand */
+        }
+      }
+      baseIdsRef.current = new Set(merged.map((n) => n.id));
+      setNodes(merged);
       setEdges(ov.edges);
     } catch {
       // Overview is a convenience view: on failure the map simply stays
@@ -190,6 +238,25 @@ export default function App() {
       const fresh = addNodes.filter((n) => !known.has(n.id));
       const nextParents = new Map(parentOfRef.current);
       for (const n of fresh) nextParents.set(n.id, nodeId);
+      // RE-PARENTING: every neighbor returned by this expansion becomes a
+      // CHILD of the clicked node — even a node already on the map from the
+      // base overview or another branch. This is what makes a click EXPAND
+      // a relation grid around the node (laid out outside the circle) instead
+      // of merely highlighting edges between fixed ring positions. The
+      // ancestor chain of the clicked node keeps its place: the explored
+      // path stays stable and no parent/child cycle can form.
+      const ancestors = new Set<string>();
+      {
+        let a: string | undefined = nodeId;
+        for (let i = 0; a && i < 8; i += 1) {
+          a = nextParents.get(a);
+          if (a) ancestors.add(a);
+        }
+      }
+      for (const n of addNodes) {
+        if (n.id === nodeId || ancestors.has(n.id)) continue;
+        nextParents.set(n.id, nodeId);
+      }
       // Branch replacement: a fresh (non-drill) click drops the old
       // branch's exclusive nodes — the base map stays untouched.
       let keptNodes = current;
@@ -207,7 +274,14 @@ export default function App() {
         const drop = new Set<string>();
         for (const n of current) {
           if (n.id === nodeId || keep.has(n.id)) continue;
-          if (nextParents.has(n.id)) drop.add(n.id); // exclusive branch member
+          if (!nextParents.has(n.id)) continue;
+          if (baseIdsRef.current.has(n.id)) {
+            // Base overview node dragged into the collapsed branch: it
+            // returns to the ring instead of disappearing from the map.
+            nextParents.delete(n.id);
+          } else {
+            drop.add(n.id); // exclusive branch member
+          }
         }
         if (drop.size > 0) {
           for (const id of drop) nextParents.delete(id);
@@ -281,12 +355,14 @@ export default function App() {
           query: req,
         });
         setWorkspace(info);
+        workspaceIdRef.current = info.workspace_id;
         setScanning(true);
         const files = await invoke<string[]>("scan_workspace", {
           workspace_id: info.workspace_id,
         });
         if (!isTauri()) {
           // Mock mode: show the demo graph and fake the event timeline.
+          baseIdsRef.current = new Set(MOCK_NODES.map((n) => n.id));
           setNodes(MOCK_NODES);
           setEdges(MOCK_EDGES);
           replayMockEvents(info.workspace_id, files, started);
@@ -334,6 +410,7 @@ export default function App() {
           workspace_id: info.workspace_id,
         });
         if (cancelled) return;
+        baseIdsRef.current = new Set(MOCK_NODES.map((n) => n.id));
         setNodes(MOCK_NODES);
         setEdges(MOCK_EDGES);
         replayMockEvents(info.workspace_id, files, performance.now());
@@ -486,8 +563,9 @@ export default function App() {
           if (!sub) continue;
           if (sub.node.file_id) ids.add(sub.node.file_id);
           if (sub.file) ids.add(sub.file.id);
-          if (sub.node.parent_id)
-            parentOfRef.current.set(sub.node.id, sub.node.parent_id);
+          // NOTE: do NOT touch parentOf here — expansion owns the layout
+          // parents; overwriting them with structural parents collapses the
+          // expanded cluster back onto the ring (the "highlight-only" bug).
         }
         // Ancestor chain (file → modules/classes → the symbol itself) so
         // the tree auto-expands down to where the selection lives.
@@ -553,6 +631,7 @@ export default function App() {
     parentOfRef.current = new Map();
     setParentOf(new Map());
     if (!isTauri()) {
+      baseIdsRef.current = new Set(MOCK_NODES.map((n) => n.id));
       setNodes(MOCK_NODES);
       setEdges(MOCK_EDGES);
     } else {
@@ -735,7 +814,12 @@ export default function App() {
             rootId={rootId}
             parentOf={parentOf}
             loading={neighborhoodBusy}
-            onSelect={(id: string, kind?: string) => selectNode(id, false, kind)}
+            onSelect={(id: string, kind?: string) =>
+              // A node that arrived with an expansion lives INSIDE the
+              // branch: clicking it drills deeper (the explored path stays).
+              // A base/overview node is a fresh pick: it replaces the branch.
+              selectNode(id, parentOfRef.current.has(id), kind)
+            }
             onReset={resetGraph}
           />
         )}

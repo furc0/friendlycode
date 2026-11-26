@@ -205,15 +205,29 @@ export function CenterMap({
     const base = nodes
       .filter((n) => !parents.has(n.id))
       .sort((a, b) => a.id.localeCompare(b.id));
-    const n = Math.max(base.length, 1);
+    // Two concentric base rings: symbols inside, files outside — files are
+    // clickable map nodes but must not crowd the symbol web.
+    const baseFiles = base.filter((n) => n.kind === "file");
+    const baseSyms = base.filter((n) => n.kind !== "file");
     const radius = RADIUS * radiusK;
-    base.forEach((node, i) => {
-      const angle = (2 * Math.PI * i) / n - Math.PI / 2;
-      map.set(node.id, {
-        x: CX + radius * Math.cos(angle),
-        y: CY + radius * Math.sin(angle),
+    const placeRing = (list: NodeDto[], r: number) => {
+      const n = Math.max(list.length, 1);
+      list.forEach((node, i) => {
+        const angle = (2 * Math.PI * i) / n - Math.PI / 2;
+        map.set(node.id, {
+          x: CX + r * Math.cos(angle),
+          y: CY + r * Math.sin(angle),
+        });
       });
-    });
+    };
+    // Files always get the outer ring; when there are no files the symbols
+    // use the classic single ring.
+    if (baseFiles.length > 0 && baseSyms.length > 0) {
+      placeRing(baseSyms, radius * 0.72);
+      placeRing(baseFiles, radius * 1.18);
+    } else {
+      placeRing(base, radius);
+    }
     // Children of every node (expansion level), in stable id order.
     // NOTE: the selected/root node is NOT moved to the center — it keeps
     // its ring position, and its relations grow around it (user rule).
@@ -247,16 +261,21 @@ export function CenterMap({
         // Direction from the map center through the parent (outward ray).
         let dir = Math.atan2(pp.y - CY, pp.x - CX);
         if (Math.hypot(pp.x - CX, pp.y - CY) < 1) dir = -Math.PI / 2;
-        // Fan siblings around the outward ray; a single child goes straight
-        // outward. Cluster distance scales with the layout radius so the
-        // radius slider spreads branches too.
-        const spread = Math.PI * 0.75;
+        // Fan siblings around the outward ray; the fan WIDENS and the
+        // distance GROWS with the number of children, so a big expansion
+        // (dozens of symbols) reads as an open grid outside the circle
+        // instead of a collapsed dot. Cluster distance scales with the
+        // layout radius so the radius slider spreads branches too.
+        const spread = Math.min(
+          Math.PI * 1.6,
+          Math.PI * (0.45 + 0.16 * siblings.length),
+        );
         const step = siblings.length > 1 ? spread / (siblings.length - 1) : 0;
         const angle =
           siblings.length > 1
             ? dir - spread / 2 + step * idx
             : dir + Math.PI / 3; // single child: slightly off-ray, less overlap
-        const dist = 70 * radiusK;
+        const dist = (70 + 4 * siblings.length) * radiusK;
         map.set(id, {
           x: pp.x + dist * Math.cos(angle),
           y: pp.y + dist * Math.sin(angle),
@@ -470,16 +489,20 @@ export function CenterMap({
                   }
                   markerEnd="url(#arrow)"
                 />
-                <text
-                  x={(a.x + b.x) / 2}
-                  y={(a.y + b.y) / 2 - 5}
-                  className="edge-label"
-                  textAnchor="middle"
-                  fontSize={edgeFont}
-                  strokeWidth={edgeStroke}
-                >
-                  {t(EDGE_LABEL_KEY[edge.edge_type] ?? "legend.other")}
-                </text>
+                {/* Edge labels only where they matter: on the active branch
+                    or when zoomed in — otherwise 100+ labels fog the map. */}
+                {(onBranch || k >= 1.3) && (
+                  <text
+                    x={(a.x + b.x) / 2}
+                    y={(a.y + b.y) / 2 - 5}
+                    className="edge-label"
+                    textAnchor="middle"
+                    fontSize={edgeFont}
+                    strokeWidth={edgeStroke}
+                  >
+                    {t(EDGE_LABEL_KEY[edge.edge_type] ?? "legend.other")}
+                  </text>
+                )}
               </g>
             );
           })}
@@ -497,6 +520,15 @@ export function CenterMap({
             const onBranch = branch ? branch.nodeIds.has(node.id) : false;
             const color = KIND_COLORS[node.kind] ?? DEFAULT_COLOR;
             const r = isRoot ? 17 : 13;
+            // Label density control: with a big overview (100+ nodes) labels
+            // only appear when zoomed in or when the node belongs to the
+            // active branch — otherwise the map turns into unreadable text.
+            const showLabel =
+              positions.ordered.length <= 60 ||
+              k >= 1.3 ||
+              selected ||
+              isRoot ||
+              onBranch;
             const label = labelFor(node);
             return (
               <g
@@ -531,18 +563,21 @@ export function CenterMap({
                   fillOpacity={selected || isRoot ? 1 : 0.75}
                   stroke="#0e1116"
                   strokeWidth={2 / Math.sqrt(k)}
-                />
-                <text
-                  x={p.x}
-                  y={p.y + r + 17}
-                  textAnchor="middle"
-                  className="node-label"
-                  fontSize={nodeFont}
-                  strokeWidth={nodeStroke}
                 >
                   <title>{node.qualified_name}</title>
-                  {label}
-                </text>
+                </circle>
+                {showLabel && (
+                  <text
+                    x={p.x}
+                    y={p.y + r + 17}
+                    textAnchor="middle"
+                    className="node-label"
+                    fontSize={nodeFont}
+                    strokeWidth={nodeStroke}
+                  >
+                    {label}
+                  </text>
+                )}
               </g>
             );
           })}
