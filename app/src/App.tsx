@@ -59,6 +59,10 @@ export default function App() {
   // Files related to the selected symbol (its file + incoming/outgoing
   // endpoints' files) — drives the highlight/branch expansion in LeftPanel.
   const [focusFileIds, setFocusFileIds] = useState<string[]>([]);
+  // Ancestor chain of the selected symbol (file → modules → symbol): rows
+  // the tree must auto-expand so the selection is visible where it lives.
+  const [focusChain, setFocusChain] = useState<string[]>([]);
+  const drillRef = useRef(false);
   const timers = useRef<number[]>([]);
   // Latest selection/mode for the auto-refresh reload (avoids stale closures).
   const selectedRef = useRef<string | null>(null);
@@ -321,11 +325,15 @@ export default function App() {
 
   // Files related to the selected symbol: its own file plus the files of
   // every incoming/outgoing edge endpoint (via evidence and endpoint ids).
+  // In drill mode (selection made inside an expanded branch) the new files
+  // MERGE into the current ones — the path already explored stays open.
   useEffect(() => {
     if (!selectedId) {
       setFocusFileIds([]);
+      setFocusChain([]);
       return;
     }
+    const drill = drillRef.current;
     let cancelled = false;
     invoke<import("./types/contract").NodeDetail>("get_node_detail", {
       query: {
@@ -366,17 +374,41 @@ export default function App() {
           if (sub.node.file_id) ids.add(sub.node.file_id);
           if (sub.file) ids.add(sub.file.id);
         }
-        setFocusFileIds([...ids]);
+        // Ancestor chain (file → modules/classes → the symbol itself) so
+        // the tree auto-expands down to where the selection lives.
+        const chain: string[] = [selectedId];
+        let cur = d.node;
+        for (let i = 0; i < 6; i += 1) {
+          const pid = cur.parent_id;
+          if (!pid) break;
+          const pd = await detailOf(pid);
+          if (!pd || cancelled) break;
+          chain.push(pid);
+          cur = pd.node;
+        }
+        setFocusChain((prev) =>
+          drill && prev.length > 0 ? [...new Set([...prev, ...chain])] : chain,
+        );
+        setFocusFileIds((prev) =>
+          drill && prev.length > 0 ? [...new Set([...prev, ...ids])] : [...ids],
+        );
       })
       .catch(() => {
-        if (!cancelled) setFocusFileIds([]);
+        if (!cancelled) {
+          setFocusFileIds([]);
+          setFocusChain([]);
+        }
       });
     return () => {
       cancelled = true;
     };
   }, [selectedId]);
 
-  const selectNode = useCallback((id: string) => {
+  /** Select a symbol. drill=true (click inside an expanded tree branch)
+   *  keeps previously expanded branches; otherwise the tree resets to the
+   *  new selection's branches. */
+  const selectNode = useCallback((id: string, drill = false) => {
+    drillRef.current = drill;
     setSelectedId(id);
     setNeighborhoodBusy(true);
     setNeighborhoodError(null);
@@ -434,6 +466,7 @@ export default function App() {
 
   const resetGraph = useCallback(() => {
     setSelectedId(null);
+    setFocusChain([]);
     setRootId(null);
     setNeighborhoodError(null);
     modeRef.current = "full";
@@ -566,7 +599,8 @@ export default function App() {
       <div className="layout">
         <LeftPanel
           workspaceId={workspace?.workspace_id ?? null}
-          onSelect={(node: NodeDto) => selectNode(node.id)}
+          onSelect={(node: NodeDto, drill?: boolean) => selectNode(node.id, !!drill)}
+          focusChain={focusChain}
           initialTab={
             typeof window !== "undefined" &&
             new URLSearchParams(window.location.search).get("tab") === "files"
@@ -621,7 +655,7 @@ export default function App() {
         <RightPanel
           selectedId={selectedId}
           nodes={nodes}
-          onSelect={selectNode}
+          onSelect={(id: string) => selectNode(id)}
         />
         <BottomPanel events={events} />
       </div>

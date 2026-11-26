@@ -11,13 +11,16 @@ import { useI18n } from "../lib/i18n";
 
 interface Props {
   workspaceId: string | null;
-  onSelect: (node: NodeDto) => void;
+  onSelect: (node: NodeDto, drill?: boolean) => void;
   /** Tab shown on mount (QA deep-link via ?tab=files). */
   initialTab?: Tab;
   /** Currently selected symbol (drives the branch highlight), null = none. */
   focusNodeId?: string | null;
   /** File ids related to the selected symbol (its file + incoming/outgoing). */
   focusFileIds?: string[];
+  /** Ancestor chain of the selected symbol (symbol → … → file): the tree
+   *  auto-expands these rows so the selection is visible where it lives. */
+  focusChain?: string[];
 }
 
 type Tab = "search" | "files";
@@ -86,6 +89,7 @@ export function LeftPanel({
   initialTab = "search",
   focusNodeId = null,
   focusFileIds = [],
+  focusChain = [],
 }: Props) {
   const { t } = useI18n();
   const [tab, setTab] = useState<Tab>(initialTab);
@@ -126,9 +130,11 @@ export function LeftPanel({
   );
 
   // When the selection changes, auto-expand the branch down to every related
-  // file (its directories + the file row itself = its symbols).
+  // file (its directories + the file row itself = its symbols) and along the
+  // ancestor chain of the selected symbol. In drill mode App merges the new
+  // related files into the old ones, so explored branches survive.
   useEffect(() => {
-    if (focusFileIds.length === 0) {
+    if (focusFileIds.length === 0 && focusChain.length === 0) {
       setAutoDirs(new Set());
       setAutoRows(new Set());
       return;
@@ -142,11 +148,12 @@ export function LeftPanel({
         rows.add(fid);
       }
     }
+    for (const id of focusChain) rows.add(id);
     setAutoDirs(dirs);
     setAutoRows(rows);
     // Re-runs only when the selection or the file list changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focusNodeId, focusFileIds, files]);
+  }, [focusNodeId, focusFileIds, focusChain, files]);
 
   // Load children of every expanded row that isn't cached yet.
   useEffect(() => {
@@ -297,9 +304,10 @@ export function LeftPanel({
     updated_at: f.updated_at,
   });
 
-  /** Symbol/module child row: click selects; file/module rows also expand. */
+  /** Symbol/module child row: rendered INSIDE an expanded branch, so a click
+   *  here is a deeper dive (drill=true) — the branch grows, not resets. */
   const renderChild = (n: NodeDto, depth: number) => {
-    const expandable = n.kind === "file" || n.kind === "module";
+    const expandable = ["file", "module", "class", "trait", "enum", "interface"].includes(n.kind);
     const open = expandable && expandedRows.has(n.id);
     const focused = focusNodeId === n.id;
     const hl = focusFileSet.has(n.id);
@@ -309,7 +317,7 @@ export function LeftPanel({
           className={`tree-row tree-symbol${hl ? " tree-file-hl" : ""}${focused ? " tree-symbol-hl" : ""}`}
           style={{ paddingLeft: 10 + depth * 14 }}
           onClick={() => {
-            onSelect(n);
+            onSelect(n, true);
             if (expandable) toggleRow(n.id);
           }}
           title={n.qualified_name}
@@ -343,7 +351,10 @@ export function LeftPanel({
           style={{ paddingLeft: 10 + depth * 14 }}
           onClick={() => {
             if (removed) return;
-            onSelect(fileToNode(f));
+            // A highlighted file is part of the current focus branch:
+            // clicking it dives deeper (merge); a plain file resets the
+            // branches to its own relations.
+            onSelect(fileToNode(f), hl);
             toggleRow(f.id);
           }}
           disabled={removed}
