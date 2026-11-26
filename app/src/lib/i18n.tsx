@@ -47,6 +47,7 @@ const EN = {
   "header.projectTitle": "Back to the project overview",
   "nav.overview": "Project overview",
   "nav.neighborhood": "Neighborhood: {name}",
+  "nav.file": "File: {name}",
   "nav.sep": "/",
 
   // welcome screen
@@ -221,6 +222,7 @@ const RU: Record<TKey, string> = {
   "header.projectTitle": "Вернуться к обзору проекта",
   "nav.overview": "Обзор проекта",
   "nav.neighborhood": "Окружение: {name}",
+  "nav.file": "Файл: {name}",
   "nav.sep": "/",
 
   "welcome.title": "FriendlyCode",

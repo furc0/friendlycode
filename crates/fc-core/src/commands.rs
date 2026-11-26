@@ -156,6 +156,20 @@ pub fn graph_overview(
     storage::graph_overview(conn, workspace_id, limit)
 }
 
+/// File-centered graph: the file's symbols, all edges touching them
+/// (incoming/outgoing) and the external endpoints of those edges.
+pub fn file_graph(
+    conn: &Connection,
+    query: &crate::contract::FileGraphQuery,
+) -> Result<crate::contract::FileGraphResult, CoreError> {
+    let (nodes, edges, truncated) = storage::file_subgraph(conn, &query.file_id, query.limit)?;
+    Ok(crate::contract::FileGraphResult {
+        nodes,
+        edges,
+        truncated,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Phase 3 navigation commands
 // ---------------------------------------------------------------------------

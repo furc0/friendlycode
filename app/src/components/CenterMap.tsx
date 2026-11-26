@@ -10,7 +10,7 @@ interface Props {
   rootId: string | null;
   /** True while the neighborhood request for the selection is in flight. */
   loading?: boolean;
-  onSelect: (id: string) => void;
+  onSelect: (id: string, kind?: string) => void;
   onReset: () => void;
 }
 
@@ -26,7 +26,7 @@ const K_MAX = 4;
 const K_STEP = 1.25;
 /** Layout-radius (node spacing) bounds, multiplied into ring distances. */
 const R_MIN = 0.5;
-const R_MAX = 2.5;
+const R_MAX = 6;
 /** Label font size is counter-scaled but clamped to this readable range. */
 const FONT_MIN = 10;
 const FONT_MAX = 14;
@@ -224,6 +224,35 @@ export function CenterMap({
     return set;
   }, [selectedId, edges]);
 
+  // Branch tree: BFS from the focus node (selection, else neighborhood root)
+  // over the drawn edges. The edges the BFS used form a spanning tree —
+  // these are drawn as a thick accent branch (the "marker outline" the
+  // user sketches), everything else fades into the background.
+  const branch = useMemo(() => {
+    const focus = selectedId ?? rootId;
+    if (!focus) return null;
+    const adj = new Map<string, { other: string; edgeId: string }[]>();
+    for (const e of edges) {
+      if (!adj.has(e.source_id)) adj.set(e.source_id, []);
+      if (!adj.has(e.target_id)) adj.set(e.target_id, []);
+      adj.get(e.source_id)!.push({ other: e.target_id, edgeId: e.id });
+      adj.get(e.target_id)!.push({ other: e.source_id, edgeId: e.id });
+    }
+    const edgeIds = new Set<string>();
+    const nodeIds = new Set<string>([focus]);
+    const queue = [focus];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const { other, edgeId } of adj.get(cur) ?? []) {
+        if (nodeIds.has(other)) continue;
+        nodeIds.add(other);
+        edgeIds.add(edgeId);
+        queue.push(other);
+      }
+    }
+    return { focus, edgeIds, nodeIds };
+  }, [selectedId, rootId, edges]);
+
   const k = view.k;
   // Counter-scaled label sizes: on-screen font stays within FONT_MIN..FONT_MAX
   // regardless of zoom; the halo stroke (3px on screen) scales with the text.
@@ -340,9 +369,12 @@ export function CenterMap({
             if (!a || !b) return null;
             const touches =
               edge.source_id === selectedId || edge.target_id === selectedId;
-            const dimmed = emphasis
-              ? !(emphasis.has(edge.source_id) && emphasis.has(edge.target_id))
-              : false;
+            const onBranch = branch ? branch.edgeIds.has(edge.id) : false;
+            const dimmed = branch
+              ? !onBranch
+              : emphasis
+                ? !(emphasis.has(edge.source_id) && emphasis.has(edge.target_id))
+                : false;
             const color = EDGE_COLORS[edge.edge_type] ?? DEFAULT_EDGE_COLOR;
             // Shorten the line so the arrowhead lands at the circle border.
             const dx = b.x - a.x;
@@ -352,15 +384,32 @@ export function CenterMap({
             const x2 = b.x - (dx / len) * r;
             const y2 = b.y - (dy / len) * r;
             return (
-              <g key={edge.id} opacity={dimmed ? 0.3 : 1}>
+              <g key={edge.id} opacity={dimmed ? 0.12 : 1}>
+                {onBranch && (
+                  /* Soft glow underlay: makes the branch read as one thick
+                     marker stroke, like a hand-drawn outline. */
+                  <line
+                    x1={a.x}
+                    y1={a.y}
+                    x2={x2}
+                    y2={y2}
+                    stroke={color}
+                    strokeOpacity={0.25}
+                    strokeWidth={9 / Math.sqrt(k)}
+                    strokeLinecap="round"
+                  />
+                )}
                 <line
                   x1={a.x}
                   y1={a.y}
                   x2={x2}
                   y2={y2}
                   stroke={color}
-                  strokeOpacity={touches ? 1 : 0.55}
-                  strokeWidth={(touches ? 2.2 : 1.2) / Math.sqrt(k)}
+                  strokeOpacity={onBranch ? 1 : touches ? 0.9 : 0.55}
+                  strokeWidth={
+                    (onBranch ? 4 : touches ? 2.2 : 1.2) / Math.sqrt(k)
+                  }
+                  strokeLinecap={onBranch ? "round" : undefined}
                   strokeDasharray={
                     edge.edge_type === "TESTS" ? "5 4" : undefined
                   }
@@ -385,7 +434,12 @@ export function CenterMap({
             if (!p) return null;
             const selected = node.id === selectedId;
             const isRoot = node.id === rootId;
-            const dim = emphasis ? !emphasis.has(node.id) : false;
+            const dim = branch
+              ? !branch.nodeIds.has(node.id)
+              : emphasis
+                ? !emphasis.has(node.id)
+                : false;
+            const onBranch = branch ? branch.nodeIds.has(node.id) : false;
             const color = KIND_COLORS[node.kind] ?? DEFAULT_COLOR;
             const r = isRoot ? 17 : 13;
             const label = labelFor(node);
@@ -396,20 +450,21 @@ export function CenterMap({
                 onClick={() => {
                   // Ignore the click that ends a background pan gesture.
                   if (panMovedRef.current) return;
-                  onSelect(node.id);
+                  onSelect(node.id, node.kind);
                 }}
                 role="button"
                 aria-label={node.qualified_name}
-                opacity={dim ? 0.35 : 1}
+                opacity={dim ? 0.15 : 1}
               >
-                {(selected || isRoot) && (
+                {(selected || isRoot || onBranch) && (
                   <circle
                     cx={p.x}
                     cy={p.y}
                     r={r + 7}
                     fill="none"
                     stroke={isRoot ? "#f0883e" : "#58a6ff"}
-                    strokeWidth={2 / Math.sqrt(k)}
+                    strokeWidth={selected || isRoot ? 2 / Math.sqrt(k) : 1.2 / Math.sqrt(k)}
+                    strokeOpacity={selected || isRoot ? 1 : 0.5}
                     strokeDasharray={isRoot && !selected ? "3 3" : undefined}
                   />
                 )}

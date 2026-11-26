@@ -11,6 +11,8 @@ import {
   type EdgeType,
   type EvidenceDto,
   type FileEntry,
+  type FileGraphQuery,
+  type FileGraphResult,
   type ListFilesQuery,
   type Neighborhood,
   type NeighborhoodQuery,
@@ -426,6 +428,57 @@ function mockListChildren(
   return { nodes: all.slice(0, limit), truncated: all.length > limit };
 }
 
+/** File-centered graph: file node + its symbols + all edges touching them
+ *  (incoming/outgoing) + external endpoints of those edges. Mirrors
+ *  storage::file_subgraph: tombstoned file -> empty graph, limit caps edges. */
+function mockGetFileGraph(query: FileGraphQuery): FileGraphResult {
+  const file = nodeById(query.file_id);
+  if (!file || file.kind !== "file") {
+    throw new Error(`mock mode: no file "${query.file_id}"`);
+  }
+  if (file.lifecycle_state === "removed") {
+    return { nodes: [], edges: [], truncated: false };
+  }
+  const limit = query.limit > 0 ? Math.min(query.limit, 500) : 100;
+  // Membership: file node + live symbols owned by the file.
+  const members = new Set<string>([file.id]);
+  for (const n of MOCK_NODES) {
+    if (
+      n.file_id === file.id &&
+      n.kind !== "file" &&
+      n.lifecycle_state !== "removed"
+    ) {
+      members.add(n.id);
+    }
+  }
+  // Edges touching the membership set (both endpoints alive), capped.
+  const alive = new Set(
+    MOCK_NODES.filter((n) => n.lifecycle_state !== "removed").map((n) => n.id),
+  );
+  const allEdges = MOCK_EDGES.filter(
+    (e) =>
+      e.fact_state !== "removed" &&
+      alive.has(e.source_id) &&
+      alive.has(e.target_id) &&
+      (members.has(e.source_id) || members.has(e.target_id)),
+  );
+  const edges = allEdges.slice(0, limit);
+  const truncated = allEdges.length > limit;
+  // Response nodes: members + external endpoints of included edges (dedup).
+  const outIds = new Set<string>(members);
+  const nodes = MOCK_NODES.filter((n) => outIds.has(n.id));
+  for (const e of edges) {
+    for (const id of [e.source_id, e.target_id]) {
+      if (!outIds.has(id)) {
+        outIds.add(id);
+        const n = nodeById(id);
+        if (n && n.lifecycle_state !== "removed") nodes.push(n);
+      }
+    }
+  }
+  return { nodes, edges, truncated };
+}
+
 /** Synthesize plausible parser evidence for an edge from its source node. */
 function evidenceFor(e: EdgeDto): EvidenceDto[] {
   const src = nodeById(e.source_id);
@@ -642,6 +695,14 @@ async function mockInvoke(
         contract_version: CONTRACT_VERSION,
         node_id: typeof q?.node_id === "string" ? q.node_id : "",
         limit: typeof q?.limit === "number" ? q.limit : 20,
+      });
+    }
+    case "get_file_graph": {
+      const q = (args?.query ?? args) as unknown as Partial<FileGraphQuery>;
+      return mockGetFileGraph({
+        contract_version: CONTRACT_VERSION,
+        file_id: typeof q?.file_id === "string" ? q.file_id : "",
+        limit: typeof q?.limit === "number" ? q.limit : 100,
       });
     }
     case "get_settings":

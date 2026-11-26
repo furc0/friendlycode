@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   CONTRACT_VERSION,
   type EdgeDto,
+  type FileGraphResult,
   type IndexEvent,
   type Neighborhood,
   type NeighborhoodQuery,
@@ -44,13 +45,16 @@ export default function App() {
   const [welcome, setWelcome] = useState(false);
   const [lastPath, setLastPath] = useState<string | null>(null);
   // "full" = whole mock graph until the first selection; "neighborhood" =
-  // accumulated neighborhoods of everything selected since the last reset.
-  const modeRef = useRef<"full" | "neighborhood">("full");
+  // accumulated neighborhoods of everything selected since the last reset;
+  // "file" = the file-subgraph view (file center, its symbols + their edges).
+  const modeRef = useRef<"full" | "neighborhood" | "file">("full");
   const nbReqRef = useRef(0);
   const [nodes, setNodes] = useState<NodeDto[]>([]);
   const [edges, setEdges] = useState<EdgeDto[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [rootId, setRootId] = useState<string | null>(null);
+  // True while the map root is a file (drives the breadcrumb label).
+  const [rootIsFile, setRootIsFile] = useState(false);
   const [neighborhoodBusy, setNeighborhoodBusy] = useState(false);
   const [neighborhoodError, setNeighborhoodError] = useState<string | null>(null);
   const [events, setEvents] = useState<TimedEvent[]>([]);
@@ -121,11 +125,21 @@ export default function App() {
     }
   }, []);
 
-  /** Reload the current view (overview or the selected node's neighborhood)
-   *  in place — used by auto-refresh; pan/zoom and other state survive. */
+  /** Reload the current view (overview, selected neighborhood or file
+   *  graph) in place — used by auto-refresh; pan/zoom and other state survive. */
   const reloadGraph = useCallback(async () => {
     const sel = selectedRef.current;
-    if (modeRef.current === "neighborhood" && sel) {
+    if (modeRef.current === "file" && sel) {
+      try {
+        const fg = await invoke<FileGraphResult>("get_file_graph", {
+          query: { contract_version: CONTRACT_VERSION, file_id: sel, limit: 150 },
+        });
+        setNodes(fg.nodes);
+        setEdges(fg.edges);
+      } catch {
+        /* keep the stale view if the refresh failed */
+      }
+    } else if (modeRef.current === "neighborhood" && sel) {
       const req: NeighborhoodQuery = {
         contract_version: CONTRACT_VERSION,
         node_id: sel,
@@ -404,15 +418,53 @@ export default function App() {
     };
   }, [selectedId]);
 
+  /** Show a FILE on the map: its symbols at the center with every edge of
+   *  every symbol (incoming/outgoing) and the external endpoints. This is
+   *  the "click a file → its relations light up" view. */
+  const selectFile = useCallback((fileId: string) => {
+    drillRef.current = false;
+    setSelectedId(fileId);
+    setNeighborhoodBusy(true);
+    setNeighborhoodError(null);
+    modeRef.current = "file";
+    setRootIsFile(true);
+    const reqId = ++nbReqRef.current;
+    void invoke<FileGraphResult>("get_file_graph", {
+      query: {
+        contract_version: CONTRACT_VERSION,
+        file_id: fileId,
+        limit: 150,
+      },
+    })
+      .then((fg) => {
+        if (reqId !== nbReqRef.current) return;
+        setNodes(fg.nodes);
+        setEdges(fg.edges);
+        setRootId(fileId);
+      })
+      .catch((err: unknown) => {
+        if (reqId !== nbReqRef.current) return;
+        setNeighborhoodError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (reqId === nbReqRef.current) setNeighborhoodBusy(false);
+      });
+  }, []);
+
   /** Select a symbol. drill=true (click inside an expanded tree branch)
    *  keeps previously expanded branches; otherwise the tree resets to the
-   *  new selection's branches. */
-  const selectNode = useCallback((id: string, drill = false) => {
+   *  new selection's branches. File nodes switch to the file-graph view. */
+  const selectNode = useCallback((id: string, drill = false, kind?: string) => {
+    if (kind === "file") {
+      selectFile(id);
+      return;
+    }
     drillRef.current = drill;
     setSelectedId(id);
     setNeighborhoodBusy(true);
     setNeighborhoodError(null);
-    const wasFull = modeRef.current === "full";
+    setRootIsFile(false);
+    const wasFull = modeRef.current !== "neighborhood";
     modeRef.current = "neighborhood";
     // Guard against out-of-order responses: only the latest request may
     // update the graph (fast selection changes used to race here).
@@ -450,7 +502,7 @@ export default function App() {
       .finally(() => {
         if (reqId === nbReqRef.current) setNeighborhoodBusy(false);
       });
-  }, []);
+  }, [selectFile]);
 
   // QA/deep-link: ?node=<id> preselects a symbol once the app is mounted
   // (also handy for humans sharing a link to a symbol).
@@ -468,6 +520,7 @@ export default function App() {
     setSelectedId(null);
     setFocusChain([]);
     setRootId(null);
+    setRootIsFile(false);
     setNeighborhoodError(null);
     modeRef.current = "full";
     if (!isTauri()) {
@@ -523,7 +576,9 @@ export default function App() {
             <>
               <span className="crumb-sep">{t("nav.sep")}</span>
               <span className="crumb crumb-active" title={rootName}>
-                {t("nav.neighborhood", { name: rootName })}
+                {t(rootIsFile ? "nav.file" : "nav.neighborhood", {
+                  name: rootName,
+                })}
               </span>
             </>
           )}
@@ -599,7 +654,9 @@ export default function App() {
       <div className="layout">
         <LeftPanel
           workspaceId={workspace?.workspace_id ?? null}
-          onSelect={(node: NodeDto, drill?: boolean) => selectNode(node.id, !!drill)}
+          onSelect={(node: NodeDto, drill?: boolean) =>
+            selectNode(node.id, !!drill, node.kind)
+          }
           focusChain={focusChain}
           initialTab={
             typeof window !== "undefined" &&
@@ -648,7 +705,7 @@ export default function App() {
             selectedId={selectedId}
             rootId={rootId}
             loading={neighborhoodBusy}
-            onSelect={selectNode}
+            onSelect={(id: string, kind?: string) => selectNode(id, false, kind)}
             onReset={resetGraph}
           />
         )}

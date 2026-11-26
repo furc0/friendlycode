@@ -626,6 +626,142 @@ pub fn graph_overview(
     Ok((nodes, edges, truncated))
 }
 
+/// File-centered subgraph for the "file graph" view: the file node, its
+/// live symbols, EVERY edge touching those symbols (incoming and outgoing,
+/// plus file-level edges anchored on the file node itself), and the
+/// external endpoints of those edges.
+///
+/// Rules:
+/// - Membership set = file node + non-tombstone symbol nodes whose
+///   `file_id` points at the file (the reliable link in the schema:
+///   index.rs writes `nodes.file_id = files.id`, and `files.id` equals the
+///   file node's id).
+/// - Edges: `fact_state != 'removed'` AND both endpoint nodes are alive
+///   (no dangling edges to tombstones).
+/// - `limit` caps the EDGE count (0 -> 100, capped at 500); `truncated`
+///   is true when more edges existed.
+/// - Unknown file id -> `NotFound`. Tombstoned file -> empty graph
+///   (the UI greys such files out; an empty view beats an error toast).
+pub fn file_subgraph(
+    conn: &Connection,
+    file_id: &str,
+    limit: u32,
+) -> Result<(Vec<NodeDto>, Vec<EdgeDto>, bool), CoreError> {
+    let limit = if limit == 0 { 100 } else { limit.min(500) };
+    let file = get_file(conn, file_id)?.ok_or_else(|| CoreError::NotFound(file_id.to_string()))?;
+    if file.lifecycle_state == FactState::Removed {
+        return Ok((Vec::new(), Vec::new(), false));
+    }
+
+    // --- Membership: file node + its live symbols --------------------------
+    let mut nodes: Vec<NodeDto> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(fnode) = get_node(conn, file_id)? {
+        if fnode.lifecycle_state != FactState::Removed {
+            seen.insert(fnode.id.clone());
+            nodes.push(fnode);
+        }
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, canonical_key, name, qualified_name, workspace_id, file_id,
+                    parent_id, language, signature, content_hash, extractor_version,
+                    lifecycle_state, created_at, updated_at
+             FROM nodes
+             WHERE file_id = ?1 AND kind != 'file' AND lifecycle_state != 'removed'
+             ORDER BY kind, name, id",
+        )?;
+        let mut rows = stmt.query_map([file_id], map_node)?;
+        while let Some(row) = rows.next() {
+            let mut node = row?;
+            node.source_range = node_location(conn, &node.id)?;
+            seen.insert(node.id.clone());
+            nodes.push(node);
+        }
+    }
+
+    // --- Edges touching the membership set ---------------------------------
+    // ?1 is reused for the file id everywhere (file node equality + the
+    // symbol-membership subquery); ?2 is the limit+1 probe row.
+    let sql = "
+        SELECT e.id, e.source_id, e.target_id, e.edge_type, e.origin, e.fact_state,
+               e.verification, e.extractor_version, e.created_at, e.updated_at
+        FROM edges e
+        JOIN nodes sn ON sn.id = e.source_id
+        JOIN nodes tn ON tn.id = e.target_id
+        WHERE e.fact_state != 'removed'
+          AND sn.lifecycle_state != 'removed'
+          AND tn.lifecycle_state != 'removed'
+          AND (
+                e.source_id = ?1
+             OR e.target_id = ?1
+             OR e.source_id IN (SELECT id FROM nodes
+                                WHERE file_id = ?1 AND lifecycle_state != 'removed')
+             OR e.target_id IN (SELECT id FROM nodes
+                                WHERE file_id = ?1 AND lifecycle_state != 'removed')
+          )
+        ORDER BY e.edge_type, e.source_id, e.id
+        LIMIT ?2";
+    let lim = (limit as u64).saturating_add(1) as i64;
+    let mut stmt = conn.prepare(sql)?;
+    let mut edges: Vec<EdgeDto> = Vec::new();
+    let mut rows = stmt.query_map(params![file_id, lim], |r| {
+        let et: String = r.get(3)?;
+        let org: String = r.get(4)?;
+        let fs: String = r.get(5)?;
+        let ver: Option<String> = r.get(6)?;
+        Ok(EdgeDto {
+            id: r.get(0)?,
+            source_id: r.get(1)?,
+            target_id: r.get(2)?,
+            edge_type: edge_type_from(&et),
+            origin: origin_from(&org),
+            fact_state: fact_state_from(&fs),
+            verification: ver.as_deref().map(|v| match v {
+                "confirmed" => VerificationState::Confirmed,
+                "rejected" => VerificationState::Rejected,
+                "superseded" => VerificationState::Superseded,
+                _ => VerificationState::Proposed,
+            }),
+            extractor_version: r.get(7)?,
+            evidence: Vec::new(),
+            created_at: r.get(8)?,
+            updated_at: r.get(9)?,
+        })
+    })?;
+    let mut truncated = false;
+    while let Some(row) = rows.next() {
+        let edge = row?;
+        if edges.len() as u64 >= limit as u64 {
+            truncated = true;
+            break;
+        }
+        edges.push(edge);
+    }
+    for edge in edges.iter_mut() {
+        edge.evidence = evidence_for_edge(conn, &edge.id)?;
+    }
+
+    // --- External endpoints of the included edges (dedup by id) ------------
+    let mut externals: Vec<NodeDto> = Vec::new();
+    for edge in &edges {
+        for endpoint in [&edge.source_id, &edge.target_id] {
+            if seen.insert(endpoint.clone()) {
+                if let Some(n) = get_node(conn, endpoint)? {
+                    if n.lifecycle_state != FactState::Removed {
+                        externals.push(n);
+                    }
+                }
+            }
+        }
+    }
+    externals.sort_by(|a, b| a.id.cmp(&b.id));
+    externals.dedup_by(|a, b| a.id == b.id);
+    nodes.extend(externals);
+
+    Ok((nodes, edges, truncated))
+}
+
 #[cfg(test)]
 mod search_kind_tests {
     use super::*;

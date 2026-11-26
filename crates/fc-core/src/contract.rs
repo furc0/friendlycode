@@ -295,6 +295,31 @@ pub struct SourceSnippetQuery {
     pub node_id: String,
 }
 
+/// File-centered graph request: symbols of one file and all their edges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileGraphQuery {
+    pub contract_version: u32,
+    pub file_id: String,
+    /// Max edges returned (graph size limit; 0 -> core default).
+    pub limit: u32,
+}
+
+impl FileGraphQuery {
+    pub fn new(file_id: impl Into<String>) -> Self {
+        Self {
+            contract_version: CONTRACT_VERSION,
+            file_id: file_id.into(),
+            limit: 100,
+        }
+    }
+}
+
+impl Versioned for FileGraphQuery {
+    fn version(&self) -> u32 {
+        self.contract_version
+    }
+}
+
 impl Versioned for SourceSnippetQuery {
     fn version(&self) -> u32 {
         self.contract_version
@@ -380,6 +405,16 @@ pub struct SearchHit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Neighborhood {
     pub root_id: String,
+    pub nodes: Vec<NodeDto>,
+    pub edges: Vec<EdgeDto>,
+    pub truncated: bool,
+}
+
+/// File-centered subgraph: the file node, its symbols, every edge touching
+/// those symbols (incoming and outgoing), and the external endpoints of
+/// those edges. `truncated` = more edges existed beyond the limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileGraphResult {
     pub nodes: Vec<NodeDto>,
     pub edges: Vec<EdgeDto>,
     pub truncated: bool,
@@ -508,6 +543,26 @@ mod tests {
         assert!(json.contains("\"auto_refresh\":true"));
         let back: AppSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(s, back);
+    }
+
+    #[test]
+    fn file_graph_dtos_roundtrip_snake_case() {
+        let q: FileGraphQuery = serde_json::from_str(
+            "{\"contract_version\":3,\"file_id\":\"f1\",\"limit\":50}",
+        )
+        .unwrap();
+        assert_eq!(q.version(), 3);
+        assert_eq!(q.file_id, "f1");
+        assert_eq!(q.limit, 50);
+        let json = serde_json::to_string(&FileGraphQuery::new("f1")).unwrap();
+        assert!(json.contains("\"contract_version\":3"));
+        assert!(json.contains("\"file_id\":\"f1\""));
+
+        let r = FileGraphResult { nodes: Vec::new(), edges: Vec::new(), truncated: true };
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(json.contains("\"truncated\":true"));
+        let back: FileGraphResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(r, back);
     }
 
     #[test]

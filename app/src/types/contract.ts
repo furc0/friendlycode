@@ -200,6 +200,13 @@ export interface SourceSnippetQuery extends Versioned {
   node_id: string;
 }
 
+/** File-centered graph request: symbols of one file and all their edges. */
+export interface FileGraphQuery extends Versioned {
+  file_id: string;
+  /** Max edges returned (graph size limit; 0 -> core default). */
+  limit: number;
+}
+
 // ---------------------------------------------------------------------------
 // App settings (contract v3)
 // ---------------------------------------------------------------------------
@@ -282,6 +289,17 @@ export interface SearchHit {
 
 export interface Neighborhood {
   root_id: string;
+  nodes: NodeDto[];
+  edges: EdgeDto[];
+  truncated: boolean;
+}
+
+/**
+ * File-centered subgraph: the file node, its symbols, every edge touching
+ * those symbols (incoming and outgoing), and the external endpoints of
+ * those edges. `truncated` = more edges existed beyond the limit.
+ */
+export interface FileGraphResult {
   nodes: NodeDto[];
   edges: EdgeDto[];
   truncated: boolean;

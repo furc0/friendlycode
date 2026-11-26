@@ -23,9 +23,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use fc_core::commands;
 use fc_core::contract::{
-    AppSettings, ChildrenQuery, IndexEvent, ListFilesQuery, Neighborhood, NeighborhoodQuery,
-    NodeDetail, NodeDetailQuery, NodeDto, OpenWorkspace, SearchHit, SearchQuery, SourceSnippet,
-    SourceSnippetQuery, WorkspaceInfo,
+    AppSettings, ChildrenQuery, FileGraphQuery, FileGraphResult, IndexEvent, ListFilesQuery,
+    Neighborhood, NeighborhoodQuery, NodeDetail, NodeDetailQuery, NodeDto, OpenWorkspace, SearchHit,
+    SearchQuery, SourceSnippet, SourceSnippetQuery, WorkspaceInfo,
 };
 use fc_core::{storage, CONTRACT_VERSION};
 
@@ -365,6 +365,19 @@ fn get_node_detail(query: NodeDetailQuery, state: State<'_, AppState>) -> Result
         .map_err(|e| e.to_string())
 }
 
+/// File-centered graph: symbols of one file + all their edges (incoming and
+/// outgoing) with external endpoints. The UI sends `{ query: {...} }`.
+#[tauri::command]
+fn get_file_graph(
+    query: FileGraphQuery,
+    state: State<'_, AppState>,
+) -> Result<FileGraphResult, String> {
+    require_version("get_file_graph", query.contract_version)?;
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    commands::file_graph(conn, &query).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn get_source_snippet(
     query: SourceSnippetQuery,
@@ -603,6 +616,7 @@ pub fn run() {
             list_files,
             list_children,
             get_node_detail,
+            get_file_graph,
             get_source_snippet,
             get_settings,
             set_settings
