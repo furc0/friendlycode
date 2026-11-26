@@ -1,0 +1,406 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
+
+/**
+ * Tiny locale layer for the whole UI.
+ *
+ * Rules that keep the interface friendly for both humans and AI agents:
+ *  - every visible string comes from this dictionary (no hardcoded literals
+ *    in components), so a translation never requires touching component code;
+ *  - `data-*` attributes, ids and enum values on the wire stay ENGLISH and
+ *    locale-independent — agents can query the DOM reliably while the user
+ *    reads Russian;
+ *  - the chosen language is persisted, so the app reopens the way it was left.
+ */
+
+export type Lang = "ru" | "en";
+const STORAGE_KEY = "friendlycode.lang";
+
+/** English is the source of truth for the key set. */
+const EN = {
+  "app.name": "FriendlyCode",
+
+  // header / navigation
+  "header.noProject": "no project opened",
+  "header.opening": "opening project…",
+  "header.scanning": "indexing…",
+  "header.open": "Open project",
+  "header.openTitle": "Choose a project folder to index",
+  "header.rescan": "Rescan",
+  "header.rescanTitle": "Re-scan the current project (incremental)",
+  "header.help": "How to use",
+  "header.helpTitle": "Show quick start (H)",
+  "header.lang": "RU",
+  "header.langTitle": "Switch interface language",
+  "header.contract": "contract v{v}",
+  "header.projectTitle": "Back to the project overview",
+  "nav.overview": "Project overview",
+  "nav.neighborhood": "Neighborhood: {name}",
+  "nav.sep": "/",
+
+  // welcome screen
+  "welcome.title": "FriendlyCode",
+  "welcome.desc":
+    "Indexes a codebase into a navigable graph of symbols, calls and tests — with evidence for every relation.",
+  "welcome.open": "Open project folder",
+  "welcome.reopen": "Reopen {path}",
+  "welcome.hint":
+    "Rust projects are indexed fully today; other languages are listed as files until their adapter lands.",
+  "welcome.step1": "Open a folder — the project gets indexed automatically.",
+  "welcome.step2":
+    "Search a symbol on the left or browse the file tree.",
+  "welcome.step3":
+    "Click a symbol: the graph shows its callers and callees.",
+  "welcome.step4":
+    "The right panel explains every relation with file and line evidence.",
+
+  // errors
+  "err.workspace": "Project failed: {msg}",
+  "err.neighborhood": "Neighborhood request failed: {msg}",
+
+  // left panel
+  "tabs.search": "Search",
+  "tabs.files": "Files",
+  "tabs.searchTitle": "Find symbols by name",
+  "tabs.filesTitle": "Browse indexed files",
+  "search.placeholder": "symbol name…",
+  "search.aria": "Search symbols",
+  "search.allKinds": "all kinds",
+  "search.kindAria": "Filter by node kind",
+  "search.searching": "searching…",
+  "search.failed": "Search failed: {msg}",
+  "search.none": "no matches",
+  "search.results": "{n} found",
+  "files.loading": "loading files…",
+  "files.failed": "File list failed: {msg}",
+  "files.none": "no files indexed",
+  "files.aria": "File tree",
+  "files.removedTitle": "removed from disk",
+
+  // node kinds
+  "kind.workspace": "workspace",
+  "kind.directory": "directory",
+  "kind.file": "file",
+  "kind.module": "module",
+  "kind.class": "class",
+  "kind.method": "method",
+  "kind.function": "function",
+  "kind.test": "test",
+  "kind.trait": "trait",
+  "kind.interface": "interface",
+  "kind.enum": "enum",
+  "kind.type_alias": "type alias",
+  "kind.constant": "constant",
+  "kind.variable": "variable",
+  "kind.field": "field",
+  "kind.parameter": "parameter",
+  "kind.macro": "macro",
+  "kind.ui_component": "UI component",
+  "kind.event": "event",
+  "kind.state": "state",
+  "kind.api_endpoint": "API endpoint",
+  "kind.asset": "asset",
+  "kind.configuration": "configuration",
+  "kind.feature": "feature",
+  "kind.workflow": "workflow",
+  "kind.workflow_step": "workflow step",
+  "kind.constraint": "constraint",
+  "kind.external_dependency": "external dependency",
+
+  // lifecycle states
+  "state.current": "current",
+  "state.removed": "removed",
+  "state.stale": "stale",
+  "state.unresolved": "unresolved",
+
+  // right panel (inspector)
+  "node.title": "Symbol",
+  "node.empty": "Select a symbol in Search, the file tree or the graph to inspect it.",
+  "node.loading": "loading details…",
+  "node.failed": "Details failed: {msg}",
+  "node.signature": "signature",
+  "node.location": "location",
+  "node.updated": "updated",
+  "node.id": "id",
+  "node.openEditor": "Open in editor",
+  "node.openEditorTitle": "Opening in an external editor is not wired yet",
+  "node.incoming": "Why it is referenced — incoming ({n})",
+  "node.outgoing": "What it uses — outgoing ({n})",
+  "node.none": "none",
+  "node.truncated": "relation list truncated by limit",
+  "node.source": "Source code",
+  "node.showSource": "Show source",
+  "node.hideSource": "Hide source",
+  "node.loadingSnip": "loading…",
+  "node.snippetFailed": "Source failed: {msg}",
+  "node.staleWarn": "file changed on disk since indexing — view may be stale",
+  "node.refreshing": "refreshing…",
+
+  // center map
+  "map.aria": "Symbol graph",
+  "map.home": "Project overview",
+  "map.homeTitle": "Back to the whole-project graph (R)",
+  "map.neighborhoodOf": "neighborhood of",
+  "map.loading": "loading neighborhood…",
+  "map.empty":
+    "Nothing to show yet: pick a symbol in Search or the file tree, or press Project overview.",
+  "map.overview": "Project overview — most connected symbols",
+  "map.truncated": "showing the top {n} most connected symbols",
+  "map.legend": "Relations",
+  "legend.CALLS": "calls",
+  "legend.TESTS": "tested by",
+  "legend.DEFINES": "defines",
+  "legend.other": "other",
+
+  // bottom panel
+  "idx.title": "Indexing",
+  "idx.waiting": "waiting for events…",
+  "idx.scanStarted": "scan started — {n} files",
+  "idx.fileIndexed": "indexed {path} ({done}/{total})",
+  "idx.fileFailed": "FAILED {path}: {msg}",
+  "idx.finished": "index finished — {ok} ok, {failed} failed in {ms} ms",
+  "idx.cancelled": "index cancelled (run {id})",
+
+  // help overlay
+  "help.title": "Quick start",
+  "help.close": "Close",
+  "help.s1t": "1. Open a project",
+  "help.s1d":
+    "“Open project” picks a folder; indexing starts automatically and its progress is shown at the bottom.",
+  "help.s2t": "2. Find a symbol",
+  "help.s2d":
+    "Search by name on the left, or browse the Files tab. Filters narrow the search to functions, tests, etc.",
+  "help.s3t": "3. Explore the graph",
+  "help.s3d":
+    "Clicking a symbol switches the map to its neighborhood (2 hops). “Project overview” returns to the whole-project view.",
+  "help.s4t": "4. Verify relations",
+  "help.s4d":
+    "The right panel lists incoming/outgoing relations with file:line evidence and the source code of the symbol.",
+  "help.keys": "Shortcuts: R — project overview, H — this help, Esc — close.",
+} as const;
+
+export type TKey = keyof typeof EN;
+
+const RU: Record<TKey, string> = {
+  "app.name": "FriendlyCode",
+
+  "header.noProject": "проект не открыт",
+  "header.opening": "открываю проект…",
+  "header.scanning": "идёт индексация…",
+  "header.open": "Открыть проект",
+  "header.openTitle": "Выбрать папку проекта для индексации",
+  "header.rescan": "Пересканировать",
+  "header.rescanTitle": "Повторное сканирование текущего проекта (инкрементальное)",
+  "header.help": "Как пользоваться",
+  "header.helpTitle": "Показать быстрое начало (H)",
+  "header.lang": "EN",
+  "header.langTitle": "Переключить язык интерфейса",
+  "header.contract": "контракт v{v}",
+  "header.projectTitle": "Вернуться к обзору проекта",
+  "nav.overview": "Обзор проекта",
+  "nav.neighborhood": "Окружение: {name}",
+  "nav.sep": "/",
+
+  "welcome.title": "FriendlyCode",
+  "welcome.desc":
+    "Индексирует кодовую базу в навигируемый граф символов, вызовов и тестов — с доказательствами для каждой связи.",
+  "welcome.open": "Открыть папку проекта",
+  "welcome.reopen": "Открыть снова: {path}",
+  "welcome.hint":
+    "Проекты на Rust индексируются полностью; другие языки пока показываются как файлы, пока их адаптер не будет готов.",
+  "welcome.step1": "Откройте папку — проект проиндексируется автоматически.",
+  "welcome.step2": "Найдите символ через поиск слева или в дереве файлов.",
+  "welcome.step3": "Клик по символу — граф покажет его вызывающих и вызываемых.",
+  "welcome.step4":
+    "Правая панель объясняет каждую связь: файл и строка, откуда она взята.",
+
+  "err.workspace": "Ошибка проекта: {msg}",
+  "err.neighborhood": "Не удалось загрузить окружение: {msg}",
+
+  "tabs.search": "Поиск",
+  "tabs.files": "Файлы",
+  "tabs.searchTitle": "Поиск символов по имени",
+  "tabs.filesTitle": "Дерево проиндексированных файлов",
+  "search.placeholder": "имя символа…",
+  "search.aria": "Поиск символов",
+  "search.allKinds": "все виды",
+  "search.kindAria": "Фильтр по виду символа",
+  "search.searching": "ищем…",
+  "search.failed": "Поиск не удался: {msg}",
+  "search.none": "нет совпадений",
+  "search.results": "найдено: {n}",
+  "files.loading": "загружаем файлы…",
+  "files.failed": "Не удалось получить список файлов: {msg}",
+  "files.none": "файлы не проиндексированы",
+  "files.aria": "Дерево файлов",
+  "files.removedTitle": "удалён с диска",
+
+  "kind.workspace": "воркспейс",
+  "kind.directory": "папка",
+  "kind.file": "файл",
+  "kind.module": "модуль",
+  "kind.class": "класс",
+  "kind.method": "метод",
+  "kind.function": "функция",
+  "kind.test": "тест",
+  "kind.trait": "трейт",
+  "kind.interface": "интерфейс",
+  "kind.enum": "перечисление",
+  "kind.type_alias": "алиас типа",
+  "kind.constant": "константа",
+  "kind.variable": "переменная",
+  "kind.field": "поле",
+  "kind.parameter": "параметр",
+  "kind.macro": "макрос",
+  "kind.ui_component": "UI-компонент",
+  "kind.event": "событие",
+  "kind.state": "состояние",
+  "kind.api_endpoint": "API-эндпоинт",
+  "kind.asset": "ресурс",
+  "kind.configuration": "конфигурация",
+  "kind.feature": "фича",
+  "kind.workflow": "процесс",
+  "kind.workflow_step": "шаг процесса",
+  "kind.constraint": "ограничение",
+  "kind.external_dependency": "внешняя зависимость",
+
+  "state.current": "актуален",
+  "state.removed": "удалён",
+  "state.stale": "устарел",
+  "state.unresolved": "нерешён",
+
+  "node.title": "Символ",
+  "node.empty":
+    "Выберите символ в поиске, дереве файлов или на графе — здесь появится его описание.",
+  "node.loading": "загружаем данные…",
+  "node.failed": "Не удалось загрузить данные: {msg}",
+  "node.signature": "сигнатура",
+  "node.location": "расположение",
+  "node.updated": "обновлён",
+  "node.id": "id",
+  "node.openEditor": "Открыть в редакторе",
+  "node.openEditorTitle": "Открытие во внешнем редакторе ещё не подключено",
+  "node.incoming": "Почему на него ссылаются — входящие ({n})",
+  "node.outgoing": "Что он использует — исходящие ({n})",
+  "node.none": "нет",
+  "node.truncated": "список связей обрезан лимитом",
+  "node.source": "Исходный код",
+  "node.showSource": "Показать код",
+  "node.hideSource": "Скрыть код",
+  "node.loadingSnip": "загрузка…",
+  "node.snippetFailed": "Не удалось загрузить код: {msg}",
+  "node.staleWarn": "файл изменён на диске после индексации — код мог устареть",
+  "node.refreshing": "обновляем…",
+
+  "map.aria": "Граф символов",
+  "map.home": "Обзор проекта",
+  "map.homeTitle": "Вернуться к графу всего проекта (R)",
+  "map.neighborhoodOf": "окружение:",
+  "map.loading": "загружаем окружение…",
+  "map.empty":
+    "Пока нечего показывать: выберите символ в поиске или дереве файлов, либо нажмите «Обзор проекта».",
+  "map.overview": "Обзор проекта — самые связанные символы",
+  "map.truncated": "показаны топ-{n} самых связанных символов",
+  "map.legend": "Связи",
+  "legend.CALLS": "вызывает",
+  "legend.TESTS": "тестируется",
+  "legend.DEFINES": "определяет",
+  "legend.other": "прочее",
+
+  "idx.title": "Индексация",
+  "idx.waiting": "ожидание событий…",
+  "idx.scanStarted": "скан начат — {n} файлов",
+  "idx.fileIndexed": "проиндексирован {path} ({done}/{total})",
+  "idx.fileFailed": "ОШИБКА {path}: {msg}",
+  "idx.finished": "индексация завершена — {ok} успешно, {failed} ошибок за {ms} мс",
+  "idx.cancelled": "индексация отменена (прогон {id})",
+
+  "help.title": "Быстрое начало",
+  "help.close": "Закрыть",
+  "help.s1t": "1. Откройте проект",
+  "help.s1d":
+    "«Открыть проект» выбирает папку; индексация стартует автоматически, прогресс — в нижней панели.",
+  "help.s2t": "2. Найдите символ",
+  "help.s2d":
+    "Поиск слева по имени или вкладка «Файлы». Фильтр сужает поиск до функций, тестов и т. д.",
+  "help.s3t": "3. Исследуйте граф",
+  "help.s3d":
+    "Клик по символу переключает карту на его окружение (2 шага). «Обзор проекта» возвращает к общему графу.",
+  "help.s4t": "4. Проверьте связи",
+  "help.s4d":
+    "Правая панель показывает входящие/исходящие связи с доказательством (файл:строка) и код символа.",
+  "help.keys": "Горячие клавиши: R — обзор проекта, H — эта справка, Esc — закрыть.",
+};
+
+const DICT: Record<Lang, Record<TKey, string>> = { en: EN, ru: RU };
+
+export type TFn = (key: TKey, vars?: Record<string, string | number>) => string;
+
+interface I18nValue {
+  lang: Lang;
+  t: TFn;
+  setLang: (l: Lang) => void;
+  toggle: () => void;
+}
+
+const I18nContext = createContext<I18nValue | null>(null);
+
+function readStoredLang(): Lang {
+  try {
+    const v = localStorage.getItem(STORAGE_KEY);
+    if (v === "ru" || v === "en") return v;
+    // First run: follow the OS locale, default to Russian for this product.
+    const nav = typeof navigator !== "undefined" ? navigator.language ?? "" : "";
+    return nav.toLowerCase().startsWith("en") ? "en" : "ru";
+  } catch {
+    return "ru";
+  }
+}
+
+export function I18nProvider({ children }: { children: ReactNode }) {
+  const [lang, setLangState] = useState<Lang>(readStoredLang);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, lang);
+    } catch {
+      /* storage may be unavailable — language just won't persist */
+    }
+    document.documentElement.lang = lang;
+  }, [lang]);
+
+  const setLang = useCallback((l: Lang) => setLangState(l), []);
+  const toggle = useCallback(
+    () => setLangState((l) => (l === "ru" ? "en" : "ru")),
+    [],
+  );
+
+  const value = useMemo<I18nValue>(() => {
+    const table = DICT[lang];
+    const t: TFn = (key, vars) => {
+      let s = table[key] ?? EN[key] ?? key;
+      if (vars) {
+        for (const [k, v] of Object.entries(vars)) {
+          s = s.replaceAll(`{${k}}`, String(v));
+        }
+      }
+      return s;
+    };
+    return { lang, t, setLang, toggle };
+  }, [lang, setLang, toggle]);
+
+  return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
+}
+
+export function useI18n(): I18nValue {
+  const ctx = useContext(I18nContext);
+  if (!ctx) throw new Error("useI18n must be used inside <I18nProvider>");
+  return ctx;
+}

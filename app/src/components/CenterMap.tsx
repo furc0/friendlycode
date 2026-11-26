@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import type { EdgeDto, EdgeType, NodeDto, NodeKind } from "../types/contract";
+import { useI18n, type TKey } from "../lib/i18n";
 
 interface Props {
   nodes: NodeDto[];
@@ -38,13 +39,19 @@ const EDGE_COLORS: Partial<Record<EdgeType, string>> = {
   TESTS: "#3fb950",
   DEFINES: "#6e7681",
 };
+/** Localized short label for an edge type (falls back to "other"). */
+const EDGE_LABEL_KEY: Partial<Record<EdgeType, TKey>> = {
+  CALLS: "legend.CALLS",
+  TESTS: "legend.TESTS",
+  DEFINES: "legend.DEFINES",
+};
 const DEFAULT_EDGE_COLOR = "#f0883e";
 
-const LEGEND: { label: string; color: string; dashed?: boolean }[] = [
-  { label: "CALLS", color: EDGE_COLORS.CALLS! },
-  { label: "TESTS", color: EDGE_COLORS.TESTS!, dashed: true },
-  { label: "DEFINES", color: EDGE_COLORS.DEFINES! },
-  { label: "other", color: DEFAULT_EDGE_COLOR },
+const LEGEND_KEYS: { key: TKey; color: string; dashed?: boolean }[] = [
+  { key: "legend.CALLS", color: EDGE_COLORS.CALLS! },
+  { key: "legend.TESTS", color: EDGE_COLORS.TESTS!, dashed: true },
+  { key: "legend.DEFINES", color: EDGE_COLORS.DEFINES! },
+  { key: "legend.other", color: DEFAULT_EDGE_COLOR },
 ];
 
 export function CenterMap({
@@ -56,6 +63,7 @@ export function CenterMap({
   onSelect,
   onReset,
 }: Props) {
+  const { t } = useI18n();
   // Root of the neighborhood sits at the center; everything else stays on a
   // stable ring sorted by id so the layout doesn't jump between selections.
   const positions = useMemo(() => {
@@ -81,27 +89,34 @@ export function CenterMap({
     <div className="panel center-map" aria-label="Graph map">
       <div className="map-toolbar">
         <button
-          className="btn"
+          className={`btn${rootId ? " btn-primary" : ""}`}
           onClick={onReset}
-          title="Reset graph (R)"
-          disabled={nodes.length === 0}
+          title={t("map.homeTitle")}
+          disabled={nodes.length === 0 && !rootId}
+          data-testid="map-home"
         >
-          Reset graph
+          ⌂ {t("map.home")}
         </button>
-        {rootId && (
+        {rootId ? (
           <span className="map-root mono">
-            neighborhood of{" "}
+            {t("map.neighborhoodOf")}{" "}
             {nodes.find((x) => x.id === rootId)?.qualified_name ?? rootId}
           </span>
+        ) : (
+          nodes.length > 0 && (
+            <span className="map-root mono">
+              {t("map.overview")}
+            </span>
+          )
         )}
-        {loading && <span className="hint">loading neighborhood…</span>}
+        {loading && <span className="hint">{t("map.loading")}</span>}
       </div>
       <svg
         viewBox={`0 0 ${W} ${H}`}
         width="100%"
         height="100%"
         role="img"
-        aria-label="Symbol graph"
+        aria-label={t("map.aria")}
       >
         <defs>
           <marker
@@ -150,7 +165,7 @@ export function CenterMap({
                 className="edge-label"
                 textAnchor="middle"
               >
-                {edge.edge_type}
+                {t(EDGE_LABEL_KEY[edge.edge_type] ?? "legend.other")}
               </text>
             </g>
           );
@@ -199,19 +214,19 @@ export function CenterMap({
         })}
 
         {/* Legend */}
-        <g transform={`translate(14 ${H - 16 - LEGEND.length * 18})`}>
+        <g transform={`translate(14 ${H - 16 - LEGEND_KEYS.length * 18})`} aria-label={t("map.legend")}>
           <rect
             x={-6}
             y={-14}
-            width={110}
-            height={LEGEND.length * 18 + 10}
+            width={130}
+            height={LEGEND_KEYS.length * 18 + 10}
             rx={6}
             fill="#161b22"
             fillOpacity={0.85}
             stroke="#21262d"
           />
-          {LEGEND.map((l, i) => (
-            <g key={l.label} transform={`translate(0 ${i * 18})`}>
+          {LEGEND_KEYS.map((l, i) => (
+            <g key={l.key} transform={`translate(0 ${i * 18})`}>
               <line
                 x1={0}
                 y1={-4}
@@ -222,16 +237,14 @@ export function CenterMap({
                 strokeDasharray={l.dashed ? "5 4" : undefined}
               />
               <text x={32} y={0} className="edge-label" fontSize={10}>
-                {l.label}
+                {t(l.key)}
               </text>
             </g>
           ))}
         </g>
       </svg>
       {nodes.length === 0 && (
-        <div className="hint map-hint">
-          select a node in Search or Files to explore its neighborhood
-        </div>
+        <div className="hint map-hint">{t("map.empty")}</div>
       )}
     </div>
   );

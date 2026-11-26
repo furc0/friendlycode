@@ -12,6 +12,7 @@ import {
 
 type Overview = { nodes: NodeDto[]; edges: EdgeDto[]; truncated: boolean };
 import { invoke, isTauri, listenIndexEvent, MOCK_EDGES, MOCK_NODES } from "./lib/tauri";
+import { useI18n } from "./lib/i18n";
 import { LeftPanel } from "./components/LeftPanel";
 import { CenterMap } from "./components/CenterMap";
 import { RightPanel } from "./components/RightPanel";
@@ -20,6 +21,7 @@ import { BottomPanel, type TimedEvent } from "./components/BottomPanel";
 const WORKSPACE_PATH = "C:/mock/game";
 
 export default function App() {
+  const { t, toggle } = useI18n();
   const [workspace, setWorkspace] = useState<WorkspaceInfo | null>(null);
   const [scanning, setScanning] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
@@ -37,6 +39,7 @@ export default function App() {
   const [neighborhoodBusy, setNeighborhoodBusy] = useState(false);
   const [neighborhoodError, setNeighborhoodError] = useState<string | null>(null);
   const [events, setEvents] = useState<TimedEvent[]>([]);
+  const [helpOpen, setHelpOpen] = useState(false);
   const timers = useRef<number[]>([]);
 
   const pushEvent = useCallback((event: IndexEvent) => {
@@ -251,57 +254,101 @@ export default function App() {
     }
   }, [loadOverview]);
 
-  // Keyboard shortcut: R resets the graph (when not typing in an input).
+  // Keyboard shortcuts: R resets the graph, H toggles help (when not typing).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && /^(input|textarea|select)$/i.test(target.tagName)) return;
-      if (
-        (e.key === "r" || e.key === "R" || e.key === "к" || e.key === "К") &&
-        !e.ctrlKey &&
-        !e.metaKey &&
-        !e.altKey
-      ) {
-        resetGraph();
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.key === "r" || e.key === "R" || e.key === "к" || e.key === "К") {
+          resetGraph();
+        } else if (e.key === "h" || e.key === "H" || e.key === "р" || e.key === "Р") {
+          setHelpOpen((v) => !v);
+        } else if (e.key === "Escape") {
+          setHelpOpen(false);
+        }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [resetGraph]);
 
+  const rootName = nodes.find((x) => x.id === rootId)?.qualified_name ?? null;
+
   return (
     <div className="app">
       <header className="header">
-        <span className="logo">FriendlyCode</span>
+        <span className="logo">{t("app.name")}</span>
+        <button
+          className="btn btn-crumb"
+          onClick={resetGraph}
+          disabled={!workspace || welcome}
+          title={t("header.projectTitle")}
+          data-testid="nav-overview"
+        >
+          {workspace ? workspace.name : t("header.noProject")}
+        </button>
+        <span className="crumbs mono" aria-label="current view">
+          <span className="crumb-sep">{t("nav.sep")}</span>
+          <span className={`crumb${rootId ? "" : " crumb-active"}`}>
+            {t("nav.overview")}
+          </span>
+          {rootName && (
+            <>
+              <span className="crumb-sep">{t("nav.sep")}</span>
+              <span className="crumb crumb-active" title={rootName}>
+                {t("nav.neighborhood", { name: rootName })}
+              </span>
+            </>
+          )}
+        </span>
         <span className="workspace mono">
           {workspace
-            ? `${workspace.name} — ${workspace.root}`
+            ? workspace.root
             : welcome
-              ? "no project opened"
-              : "opening workspace…"}
+              ? t("header.noProject")
+              : t("header.opening")}
         </span>
         <span className="header-actions">
-          {scanning && <span className="hint">scanning…</span>}
+          {scanning && <span className="hint">{t("header.scanning")}</span>}
           <button
             className="btn"
             onClick={() => void handleOpen()}
             disabled={scanning}
-            title="Choose a project folder to index"
+            title={t("header.openTitle")}
+            data-testid="open-project"
           >
-            Open project
+            {t("header.open")}
           </button>
           {workspace && (
             <button
               className="btn"
               onClick={() => void openAndScan(workspace.root)}
               disabled={scanning}
-              title="Re-scan the current workspace (incremental)"
+              title={t("header.rescanTitle")}
             >
-              Rescan
+              {t("header.rescan")}
             </button>
           )}
+          <button
+            className="btn"
+            onClick={() => setHelpOpen((v) => !v)}
+            title={t("header.helpTitle")}
+            aria-pressed={helpOpen}
+            data-testid="help"
+          >
+            {t("header.help")}
+          </button>
+          <button
+            className="btn btn-lang"
+            onClick={toggle}
+            title={t("header.langTitle")}
+            data-testid="lang-toggle"
+          >
+            {t("header.lang")}
+          </button>
         </span>
-        <span className="contract mono">contract v{CONTRACT_VERSION}</span>
+        <span className="contract mono">{t("header.contract", { v: CONTRACT_VERSION })}</span>
       </header>
       <div className="layout">
         <LeftPanel
@@ -311,17 +358,21 @@ export default function App() {
         {welcome ? (
           <div className="panel welcome" aria-label="Welcome">
             <div className="welcome-card">
-              <h1>FriendlyCode</h1>
-              <p>
-                Indexes a codebase into a navigable graph of symbols, calls
-                and tests — with evidence for every relation.
-              </p>
+              <h1>{t("welcome.title")}</h1>
+              <p>{t("welcome.desc")}</p>
+              <ol className="welcome-steps">
+                <li>{t("welcome.step1")}</li>
+                <li>{t("welcome.step2")}</li>
+                <li>{t("welcome.step3")}</li>
+                <li>{t("welcome.step4")}</li>
+              </ol>
               <button
                 className="btn btn-primary"
                 onClick={() => void handleOpen()}
                 disabled={scanning}
+                data-testid="welcome-open"
               >
-                Open project folder
+                {t("welcome.open")}
               </button>
               {lastPath && (
                 <button
@@ -329,13 +380,10 @@ export default function App() {
                   onClick={() => void openAndScan(lastPath)}
                   disabled={scanning}
                 >
-                  Reopen {lastPath}
+                  {t("welcome.reopen", { path: lastPath })}
                 </button>
               )}
-              <p className="hint">
-                Rust projects are indexed fully today; other languages are
-                listed as files until their adapter lands.
-              </p>
+              <p className="hint">{t("welcome.hint")}</p>
             </div>
           </div>
         ) : (
@@ -357,10 +405,44 @@ export default function App() {
         <BottomPanel events={events} />
       </div>
       {scanError && (
-        <div className="error app-error">workspace failed: {scanError}</div>
+        <div className="error app-error">{t("err.workspace", { msg: scanError })}</div>
       )}
       {neighborhoodError && (
-        <div className="error app-error">get_neighborhood failed: {neighborhoodError}</div>
+        <div className="error app-error">{t("err.neighborhood", { msg: neighborhoodError })}</div>
+      )}
+      {helpOpen && (
+        <div
+          className="help-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("help.title")}
+          onClick={() => setHelpOpen(false)}
+          data-testid="help-overlay"
+        >
+          <div className="help-card" onClick={(e) => e.stopPropagation()}>
+            <h2>{t("help.title")}</h2>
+            <div className="help-step">
+              <div className="help-step-title">{t("help.s1t")}</div>
+              <p>{t("help.s1d")}</p>
+            </div>
+            <div className="help-step">
+              <div className="help-step-title">{t("help.s2t")}</div>
+              <p>{t("help.s2d")}</p>
+            </div>
+            <div className="help-step">
+              <div className="help-step-title">{t("help.s3t")}</div>
+              <p>{t("help.s3d")}</p>
+            </div>
+            <div className="help-step">
+              <div className="help-step-title">{t("help.s4t")}</div>
+              <p>{t("help.s4d")}</p>
+            </div>
+            <p className="hint">{t("help.keys")}</p>
+            <button className="btn btn-primary" onClick={() => setHelpOpen(false)} autoFocus>
+              {t("help.close")}
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );

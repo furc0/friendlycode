@@ -7,6 +7,7 @@ import {
   type SearchHit,
 } from "../types/contract";
 import { invoke } from "../lib/tauri";
+import { useI18n } from "../lib/i18n";
 
 interface Props {
   workspaceId: string | null;
@@ -112,6 +113,7 @@ function DirRow({
 // ---------------------------------------------------------------------------
 
 export function LeftPanel({ workspaceId, onSelect }: Props) {
+  const { t } = useI18n();
   const [tab, setTab] = useState<Tab>("search");
 
   // --- Search tab state ---------------------------------------------------
@@ -232,11 +234,11 @@ export function LeftPanel({ workspaceId, onSelect }: Props) {
               });
           }}
           disabled={removed}
-          title={removed ? "removed from disk" : f.rel_path}
+          title={removed ? t("files.removedTitle") : f.rel_path}
         >
           <span className="tree-name mono">{f.name}</span>
           <span className="tree-meta mono">{f.symbol_count}</span>
-          {removed && <span className="badge badge-removed">removed</span>}
+          {removed && <span className="badge badge-removed">{t("state.removed")}</span>}
         </button>
       </li>
     );
@@ -250,16 +252,18 @@ export function LeftPanel({ workspaceId, onSelect }: Props) {
           aria-selected={tab === "search"}
           className={`tab${tab === "search" ? " tab-active" : ""}`}
           onClick={() => setTab("search")}
+          title={t("tabs.searchTitle")}
         >
-          Search
+          {t("tabs.search")}
         </button>
         <button
           role="tab"
           aria-selected={tab === "files"}
           className={`tab${tab === "files" ? " tab-active" : ""}`}
           onClick={() => setTab("files")}
+          title={t("tabs.filesTitle")}
         >
-          Files
+          {t("tabs.files")}
         </button>
       </div>
 
@@ -268,26 +272,26 @@ export function LeftPanel({ workspaceId, onSelect }: Props) {
           <input
             className="search-input"
             type="text"
-            placeholder="symbol name…"
+            placeholder={t("search.placeholder")}
             value={text}
             onChange={(e) => setText(e.target.value)}
-            aria-label="Search symbols"
+            aria-label={t("search.aria")}
           />
           <select
             className="kind-select"
             value={kindFilter}
             onChange={(e) => setKindFilter(e.target.value as NodeKind | "")}
-            aria-label="Filter by node kind"
+            aria-label={t("search.kindAria")}
           >
-            <option value="">all kinds</option>
+            <option value="">{t("search.allKinds")}</option>
             {KIND_OPTIONS.map((k) => (
               <option key={k} value={k}>
-                {k}
+                {t(`kind.${k}` as const)}
               </option>
             ))}
           </select>
-          {busy && <div className="hint">searching…</div>}
-          {searchError && <div className="error">search failed: {searchError}</div>}
+          {busy && <div className="hint">{t("search.searching")}</div>}
+          {searchError && <div className="error">{t("search.failed", { msg: searchError })}</div>}
           <ul className="hit-list">
             {hits.map((hit) => (
               <li key={hit.node.id}>
@@ -308,7 +312,10 @@ export function LeftPanel({ workspaceId, onSelect }: Props) {
               </li>
             ))}
             {!busy && !searchError && text.trim().length > 0 && hits.length === 0 && (
-              <li className="hint">no matches</li>
+              <li className="hint">{t("search.none")}</li>
+            )}
+            {!busy && hits.length > 0 && (
+              <li className="hint">{t("search.results", { n: hits.length })}</li>
             )}
           </ul>
         </>
@@ -316,9 +323,9 @@ export function LeftPanel({ workspaceId, onSelect }: Props) {
 
       {tab === "files" && (
         <>
-          {filesBusy && <div className="hint">loading files…</div>}
-          {filesError && <div className="error">list_files failed: {filesError}</div>}
-          <ul className="tree" aria-label="File tree">
+          {filesBusy && <div className="hint">{t("files.loading")}</div>}
+          {filesError && <div className="error">{t("files.failed", { msg: filesError })}</div>}
+          <ul className="tree" aria-label={t("files.aria")}>
             {!filesBusy && !filesError && (
               <>
                 {[...tree.dirs.values()]
@@ -334,7 +341,7 @@ export function LeftPanel({ workspaceId, onSelect }: Props) {
                     />
                   ))}
                 {tree.files.map((f) => renderFile(f, 0))}
-                {files.length === 0 && <li className="hint">no files indexed</li>}
+                {files.length === 0 && <li className="hint">{t("files.none")}</li>}
               </>
             )}
           </ul>

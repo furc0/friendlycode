@@ -7,6 +7,7 @@ import {
   type SourceSnippet,
 } from "../types/contract";
 import { invoke } from "../lib/tauri";
+import { useI18n } from "../lib/i18n";
 
 interface Props {
   /** Currently selected node id (null = nothing selected). */
@@ -27,6 +28,7 @@ function evidenceLoc(e: EdgeDto, byId: Map<string, NodeDto>): string | null {
 }
 
 export function RightPanel({ selectedId, nodes, onSelect }: Props) {
+  const { t } = useI18n();
   const [detail, setDetail] = useState<NodeDetail | null>(null);
   const byId = useMemo(
     () => new Map(nodes.map((n) => [n.id, n])),
@@ -74,6 +76,10 @@ export function RightPanel({ selectedId, nodes, onSelect }: Props) {
 
   const showSource = () => {
     if (!selectedId) return;
+    if (snippet) {
+      setSnippet(null); // toggle: hide the already-loaded snippet
+      return;
+    }
     const forId = selectedId;
     setSnippetBusy(true);
     setSnippetError(null);
@@ -94,27 +100,27 @@ export function RightPanel({ selectedId, nodes, onSelect }: Props) {
 
   if (!selectedId) {
     return (
-      <aside className="panel right-panel" aria-label="Node details">
-        <div className="panel-title">Node</div>
-        <div className="hint">select a node to inspect it</div>
+      <aside className="panel right-panel" aria-label={t("node.title")}>
+        <div className="panel-title">{t("node.title")}</div>
+        <div className="hint">{t("node.empty")}</div>
       </aside>
     );
   }
 
   if (busy && !detail) {
     return (
-      <aside className="panel right-panel" aria-label="Node details">
-        <div className="panel-title">Node</div>
-        <div className="hint">loading detail…</div>
+      <aside className="panel right-panel" aria-label={t("node.title")}>
+        <div className="panel-title">{t("node.title")}</div>
+        <div className="hint">{t("node.loading")}</div>
       </aside>
     );
   }
 
   if (error || !detail) {
     return (
-      <aside className="panel right-panel" aria-label="Node details">
-        <div className="panel-title">Node</div>
-        <div className="error">get_node_detail failed: {error ?? "no data"}</div>
+      <aside className="panel right-panel" aria-label={t("node.title")}>
+        <div className="panel-title">{t("node.title")}</div>
+        <div className="error">{t("node.failed", { msg: error ?? "no data" })}</div>
       </aside>
     );
   }
@@ -148,79 +154,81 @@ export function RightPanel({ selectedId, nodes, onSelect }: Props) {
   const snippetLines = snippet ? snippet.text.replace(/\n+$/, "").split("\n") : [];
 
   return (
-    <aside className="panel right-panel" aria-label="Node details">
-      <div className="panel-title">Node</div>
+    <aside className="panel right-panel" aria-label={t("node.title")}>
+      <div className="panel-title">{t("node.title")}</div>
       <div className="card">
         <div className="card-name mono">{node.qualified_name}</div>
         <div className="card-row">
-          <span className={`kind-chip kind-${node.kind}`}>{node.kind}</span>
-          <span className={`badge ${stateClass}`}>{node.lifecycle_state}</span>
+          <span className={`kind-chip kind-${node.kind}`}>{t(`kind.${node.kind}` as const)}</span>
+          <span className={`badge ${stateClass}`}>
+            {t(`state.${node.lifecycle_state}` as const)}
+          </span>
           {node.language && <span className="lang">{node.language}</span>}
         </div>
         <dl>
           {node.signature && (
             <>
-              <dt>signature</dt>
+              <dt>{t("node.signature")}</dt>
               <dd className="mono">{node.signature}</dd>
             </>
           )}
           {detail.location && (
             <>
-              <dt>location</dt>
+              <dt>{t("node.location")}</dt>
               <dd className="mono">
                 {detail.file?.rel_path ?? detail.location.path}:
                 {detail.location.line}{" "}
                 <button
                   className="btn"
-                  title="Open in editor is not wired in mock mode"
+                  title={t("node.openEditorTitle")}
                   onClick={() => {
-                    /* no-op in mock mode */
+                    /* no-op until the editor bridge lands */
                   }}
                 >
-                  Open in editor
+                  {t("node.openEditor")}
                 </button>
               </dd>
             </>
           )}
-          <dt>updated</dt>
+          <dt>{t("node.updated")}</dt>
           <dd className="mono">{node.updated_at}</dd>
-          <dt>id</dt>
+          <dt>{t("node.id")}</dt>
           <dd className="mono">{node.id}</dd>
         </dl>
 
         <div className="sub-title">
-          Why this relation — incoming ({detail.incoming.length})
+          {t("node.incoming", { n: detail.incoming.length })}
         </div>
         <ul className="edge-list">
           {detail.incoming.map((e) =>
             renderEdge(e, e.source_id === node.id ? e.target_id : e.source_id, "in"),
           )}
-          {detail.incoming.length === 0 && <li className="hint">none</li>}
+          {detail.incoming.length === 0 && <li className="hint">{t("node.none")}</li>}
         </ul>
 
         <div className="sub-title">
-          Outgoing ({detail.outgoing.length})
+          {t("node.outgoing", { n: detail.outgoing.length })}
         </div>
         <ul className="edge-list">
           {detail.outgoing.map((e) =>
             renderEdge(e, e.target_id === node.id ? e.source_id : e.target_id, "out"),
           )}
-          {detail.outgoing.length === 0 && <li className="hint">none</li>}
+          {detail.outgoing.length === 0 && <li className="hint">{t("node.none")}</li>}
         </ul>
         {detail.truncated && (
-          <div className="hint">relation list truncated by limit</div>
+          <div className="hint">{t("node.truncated")}</div>
         )}
 
-        <div className="sub-title">Source</div>
+        <div className="sub-title">{t("node.source")}</div>
         <button className="btn" onClick={showSource} disabled={snippetBusy}>
-          {snippetBusy ? "loading…" : "Show source"}
+          {snippetBusy ? t("node.loadingSnip") : snippet ? t("node.hideSource") : t("node.showSource")}
         </button>
-        {snippetError && <div className="error">snippet failed: {snippetError}</div>}
+        {snippetError && <div className="error">{t("node.snippetFailed", { msg: snippetError })}</div>}
         {snippet && (
           <div className="snippet">
             {snippet.modified_since_index && (
               <div className="warn">
-                ⚠ file changed on disk since indexing — view may be stale
+                ⚠ {t("node.staleWarn")}
               </div>
             )}
             <div className="snippet-path mono">
@@ -236,7 +244,7 @@ export function RightPanel({ selectedId, nodes, onSelect }: Props) {
             </pre>
           </div>
         )}
-        {busy && <div className="hint">refreshing…</div>}
+        {busy && <div className="hint">{t("node.refreshing")}</div>}
       </div>
     </aside>
   );

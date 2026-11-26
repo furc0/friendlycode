@@ -692,3 +692,140 @@ body {
 ::-webkit-scrollbar-track {
   background: transparent;
 }
+
+/* Navigation breadcrumbs & language toggle ----------------------------- */
+
+.btn-crumb {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.crumbs {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-dim);
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.crumb-sep {
+  color: #4d5866;
+}
+
+.crumb {
+  max-width: 340px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.crumb-active {
+  color: var(--accent);
+}
+
+.btn-lang {
+  min-width: 34px;
+  font-weight: 700;
+}
+
+/* Primary button -------------------------------------------------------- */
+
+.btn-primary {
+  background: #1f6feb;
+  border-color: #1f6feb;
+  color: #fff;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: #388bfd;
+}
+
+/* Welcome screen --------------------------------------------------------- */
+
+.welcome {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.welcome-card {
+  max-width: 520px;
+  padding: 32px;
+  text-align: center;
+}
+
+.welcome-card h1 {
+  margin: 0 0 12px;
+  font-size: 28px;
+}
+
+.welcome-card p {
+  color: var(--text-dim);
+  line-height: 1.5;
+}
+
+.welcome-steps {
+  text-align: left;
+  color: var(--text);
+  margin: 16px auto;
+  padding-left: 22px;
+  line-height: 1.7;
+  font-size: 13px;
+  max-width: 420px;
+}
+
+.welcome-card .btn {
+  margin: 6px 6px 0;
+}
+
+/* Help overlay ----------------------------------------------------------- */
+
+.help-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(6, 8, 12, 0.7);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 50;
+}
+
+.help-card {
+  background: var(--panel);
+  border: 1px solid var(--panel-border);
+  border-radius: 10px;
+  padding: 24px 28px;
+  max-width: 560px;
+  width: min(92vw, 560px);
+  max-height: 84vh;
+  overflow: auto;
+}
+
+.help-card h2 {
+  margin: 0 0 14px;
+  font-size: 20px;
+}
+
+.help-step {
+  margin-bottom: 12px;
+}
+
+.help-step-title {
+  font-weight: 600;
+  color: var(--accent);
+  margin-bottom: 2px;
+}
+
+.help-step p {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.help-card .btn-primary {
+  margin-top: 12px;
+}
+
