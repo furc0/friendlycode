@@ -11,6 +11,7 @@
 //! honest about what it does not understand.
 
 pub mod generic;
+pub mod python;
 pub mod rust;
 
 use serde::{Deserialize, Serialize};
@@ -86,7 +87,7 @@ pub struct Registry {
 impl Default for Registry {
     fn default() -> Self {
         Self {
-            adapters: vec![Box::new(rust::RustAdapter)],
+            adapters: vec![Box::new(rust::RustAdapter), Box::new(python::PythonAdapter)],
             fallback: Box::new(generic::GenericAdapter),
         }
     }
@@ -134,6 +135,8 @@ mod tests {
         let reg = Registry::default();
         assert_eq!(reg.adapter_for("src/player.rs").language(), "rust");
         assert_eq!(reg.adapter_for("SRC/PLAYER.RS").language(), "rust");
+        assert_eq!(reg.adapter_for("game/player.py").language(), "python");
+        assert_eq!(reg.adapter_for("GAME/PLAYER.PY").language(), "python");
         // Unknown language: generic fallback, never panics.
         assert_eq!(reg.adapter_for("scripts/boss.gd").language(), "generic");
         assert_eq!(reg.adapter_for("Makefile").language(), "generic");

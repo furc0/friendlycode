@@ -19,6 +19,8 @@ struct Pattern {
 enum Kind {
     /// Match if any directory component equals this name.
     DirComponent(String),
+    /// Match if any directory component ends with this suffix (e.g. ".dist-info").
+    DirSuffix(String),
     /// Match file name suffix (e.g. ".min.js").
     Suffix(String),
     /// Match full relative path (forward slashes).
@@ -38,6 +40,19 @@ const DEFAULT_IGNORE: &str = "\
 node_modules/
 vendor/
 target/
+.venv/
+venv/
+.conda/
+site-packages/
+*.dist-info/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pytype/
+.tox/
+.nox/
+.eggs/
 build/
 dist/
 out/
@@ -98,7 +113,14 @@ impl IgnoreRules {
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .map(|l| {
                 let kind = if let Some(stripped) = l.strip_suffix('/') {
-                    Kind::DirComponent(stripped.to_string())
+                    // `*.ext/` is a directory-suffix rule (e.g. `*.dist-info/`);
+                    // a bare `*foo/` is treated as a literal directory name to
+                    // avoid accidental wildcard matches.
+                    if let Some(sfx) = stripped.strip_prefix("*.") {
+                        Kind::DirSuffix(format!(".{sfx}"))
+                    } else {
+                        Kind::DirComponent(stripped.to_string())
+                    }
                 } else if l.starts_with("*.") {
                     Kind::Suffix(l[1..].to_string())
                 } else {
@@ -123,6 +145,11 @@ impl IgnoreRules {
             match &p.kind {
                 Kind::DirComponent(name) => {
                     if path.split('/').any(|c| c == name) {
+                        return true;
+                    }
+                }
+                Kind::DirSuffix(sfx) => {
+                    if path.split('/').any(|c| c.ends_with(sfx.as_str())) {
                         return true;
                     }
                 }
@@ -160,6 +187,15 @@ mod tests {
         assert!(r.is_ignored("src/app.min.js"));
         assert!(r.is_ignored("src/engine.dll"));
         assert!(r.is_ignored("app/.env"));
+        // Python virtualenvs and package metadata must never pollute the map.
+        assert!(r.is_ignored(".venv/Lib/site-packages/aiohttp/web.py"));
+        assert!(r.is_ignored("venv/lib/python3.11/site.py"));
+        assert!(r.is_ignored(
+            ".venv/Lib/site-packages/aiofiles-25.1.0.dist-info/INSTALLER"
+        ));
+        assert!(r.is_ignored("pkg.egg-info/PKG-INFO"));
+        assert!(r.is_ignored("tests/__pycache__/test_x.cpython-311.pyc"));
+        assert!(r.is_ignored("src/.pytest_cache/v/cache/lastfailed"));
     }
 
     #[test]
@@ -168,6 +204,9 @@ mod tests {
         assert!(!r.is_ignored("src/player.rs"));
         assert!(!r.is_ignored("game/scripts/take_damage.py"));
         assert!(!r.is_ignored("README.md"));
+        // A file merely named like a venv artifact is still source.
+        assert!(!r.is_ignored("docs/venv.md"));
+        assert!(!r.is_ignored("src/venv_tools.py"));
     }
 
     #[test]
