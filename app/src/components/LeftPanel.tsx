@@ -353,9 +353,11 @@ export function LeftPanel({
             if (removed) return;
             // A highlighted file is part of the current focus branch:
             // clicking it dives deeper (merge); a plain file resets the
-            // branches to its own relations.
+            // branches to its own relations. A highlighted file is already
+            // auto-expanded — no manual toggle (avoids a collapse/re-open
+            // flicker frame).
             onSelect(fileToNode(f), hl);
-            toggleRow(f.id);
+            if (!hl) toggleRow(f.id);
           }}
           disabled={removed}
           title={removed ? t("files.removedTitle") : f.rel_path}
