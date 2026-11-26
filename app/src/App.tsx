@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   CONTRACT_VERSION,
   type EdgeDto,
-  type FileEntry,
   type FileGraphResult,
   type IndexEvent,
   type Neighborhood,
@@ -35,29 +34,6 @@ import { RightPanel } from "./components/RightPanel";
 import { BottomPanel, type TimedEvent } from "./components/BottomPanel";
 
 const WORKSPACE_PATH = "C:/mock/game";
-
-/** FileEntry -> map node: files live ON the map as clickable nodes, so the
- *  user can pick a file by clicking it in the graph, not only in the tree. */
-function fileToNode(f: FileEntry): NodeDto {
-  return {
-    id: f.id,
-    kind: "file",
-    canonical_key: `file:${f.rel_path}`,
-    name: f.name,
-    qualified_name: f.rel_path,
-    workspace_id: f.workspace_id,
-    file_id: f.id,
-    parent_id: null,
-    language: f.language,
-    source_range: null,
-    signature: null,
-    content_hash: f.content_hash,
-    extractor_version: "file-0.1.0",
-    lifecycle_state: f.lifecycle_state,
-    created_at: f.updated_at,
-    updated_at: f.updated_at,
-  };
-}
 
 export default function App() {
   const { t, toggle } = useI18n();
@@ -157,30 +133,16 @@ export default function App() {
   );
 
   /** Load the workspace graph overview into the map (real shell mode).
-   *  File nodes are MERGED into the map as well: files must be visible and
-   *  clickable on the map itself, not only inside the left tree. */
+   *  ONLY the overview lives on the base map: merging every file node in
+   *  created a second ring of thousands of nodes - pure noise that also
+   *  killed rendering. Files still become clickable map nodes the moment
+   *  they appear as endpoints of an expanded branch. */
   const loadOverview = useCallback(async () => {
     try {
       const ov = await invoke<Overview>("get_graph_overview", { limit: 80 });
       modeRef.current = "full";
-      let merged = ov.nodes;
-      const wsId = workspaceIdRef.current;
-      if (wsId) {
-        try {
-          const files = await invoke<FileEntry[]>("list_files", {
-            query: { contract_version: CONTRACT_VERSION, workspace_id: wsId },
-          });
-          const byId = new Map(ov.nodes.map((n) => [n.id, n]));
-          for (const f of files) {
-            if (!byId.has(f.id)) byId.set(f.id, fileToNode(f));
-          }
-          merged = [...byId.values()];
-        } catch {
-          /* file list unavailable — overview nodes stand */
-        }
-      }
-      baseIdsRef.current = new Set(merged.map((n) => n.id));
-      setNodes(merged);
+      baseIdsRef.current = new Set(ov.nodes.map((n) => n.id));
+      setNodes(ov.nodes);
       setEdges(ov.edges);
     } catch {
       // Overview is a convenience view: on failure the map simply stays

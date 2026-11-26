@@ -35,6 +35,9 @@ const FONT_MIN = 10;
 const FONT_MAX = 14;
 /** Labels longer than this get ellipsized (full name stays in `title`). */
 const LABEL_MAX = 24;
+/** Minimum distance between two nodes before the collision pass pushes
+ *  them apart (node diameter + breathing room for labels). */
+const NODE_MIN_DIST = 34;
 
 /** Viewport transform: the <g> is drawn as translate(x,y) scale(k). */
 interface View {
@@ -90,6 +93,16 @@ function truncate(s: string): string {
  * SVG graph with pan/zoom: all nodes live inside one transformed <g>, so
  * panning/zooming never mutates node coordinates. The layout radius slider
  * scales node distances (positions are derived, not stored).
+ *
+ * Layout model (Obsidian local-graph style):
+ *  - the base overview sits on one ring;
+ *  - clicking a node opens its relations as a LOCAL GRAPH around the node
+ *    itself: depth-1 neighbors form an even circle centered on the node,
+ *    deeper levels fan around their own parent — link lines always run
+ *    between real laid-out positions, never just highlight the ring;
+ *  - everything outside the opened branch fades to near-invisible and its
+ *    edges are not rendered at all (rendering cost stays proportional to
+ *    the branch, not to the whole workspace).
  */
 export function CenterMap({
   nodes,
@@ -193,44 +206,55 @@ export function CenterMap({
     svgRef.current?.releasePointerCapture(e.pointerId);
   };
 
-  // Layout that NEVER re-centers on selection: base (overview) nodes keep
-  // their stable ring positions; nodes revealed by an expansion are placed
-  // as a cluster AROUND their parent, fanning outward from the map center
-  // ("the relation grid opens outside the circle"). Deeper levels grow
-  // around their own parent, so drilling reads as a growing branch.
+  // Branch membership: the focus node, its explored ancestors (parentOf
+  // chain) and every descendant revealed under it. Derived from parentOf —
+  // NOT from edges — so the visible branch matches the laid-out cluster
+  // exactly and base nodes never get dragged into the highlight.
+  const branch = useMemo(() => {
+    const focus = selectedId ?? rootId;
+    if (!focus) return null;
+    const parents = parentOf ?? new Map<string, string>();
+    const nodeIds = new Set<string>([focus]);
+    // Ancestors stay in the branch (the explored path stays visible).
+    let a: string | undefined = focus;
+    for (let i = 0; a && i < 12; i += 1) {
+      a = parents.get(a);
+      if (a) nodeIds.add(a);
+    }
+    // Descendants: repeat until stable — independent of parentOf insertion
+    // order, so a deeper expansion chain can never leak out of the branch.
+    for (let progress = true; progress; ) {
+      progress = false;
+      for (const [child, p] of parents) {
+        if (nodeIds.has(child)) continue;
+        if (nodeIds.has(p)) {
+          nodeIds.add(child);
+          progress = true;
+        }
+      }
+    }
+    return { focus, nodeIds };
+  }, [selectedId, rootId, parentOf]);
+
+  // Layout: base ring + Obsidian-style local graphs around expanded nodes.
   const positions = useMemo(() => {
     const map = new Map<string, { x: number; y: number }>();
     const byId = new Map(nodes.map((n) => [n.id, n]));
     const parents = parentOf ?? new Map<string, string>();
-    const base = nodes
-      .filter((n) => !parents.has(n.id))
-      .sort((a, b) => a.id.localeCompare(b.id));
-    // Two concentric base rings: symbols inside, files outside — files are
-    // clickable map nodes but must not crowd the symbol web.
-    const baseFiles = base.filter((n) => n.kind === "file");
-    const baseSyms = base.filter((n) => n.kind !== "file");
     const radius = RADIUS * radiusK;
-    const placeRing = (list: NodeDto[], r: number) => {
-      const n = Math.max(list.length, 1);
-      list.forEach((node, i) => {
-        const angle = (2 * Math.PI * i) / n - Math.PI / 2;
-        map.set(node.id, {
-          x: CX + r * Math.cos(angle),
-          y: CY + r * Math.sin(angle),
-        });
+    // Base nodes (no expansion parent) sit on the overview ring.
+    const base = nodes
+      .filter((n) => !parents.has(n.id) || !byId.has(parents.get(n.id)!))
+      .sort((a, b) => a.id.localeCompare(b.id));
+    const nBase = Math.max(base.length, 1);
+    base.forEach((node, i) => {
+      const angle = (2 * Math.PI * i) / nBase - Math.PI / 2;
+      map.set(node.id, {
+        x: CX + radius * Math.cos(angle),
+        y: CY + radius * Math.sin(angle),
       });
-    };
-    // Files always get the outer ring; when there are no files the symbols
-    // use the classic single ring.
-    if (baseFiles.length > 0 && baseSyms.length > 0) {
-      placeRing(baseSyms, radius * 0.72);
-      placeRing(baseFiles, radius * 1.18);
-    } else {
-      placeRing(base, radius);
-    }
-    // Children of every node (expansion level), in stable id order.
-    // NOTE: the selected/root node is NOT moved to the center — it keeps
-    // its ring position, and its relations grow around it (user rule).
+    });
+    // Children lists (stable order) for the cluster layout.
     const kids = new Map<string, string[]>();
     for (const node of nodes) {
       const p = parents.get(node.id);
@@ -239,93 +263,128 @@ export function CenterMap({
       kids.get(p)!.push(node.id);
     }
     for (const list of kids.values()) list.sort();
-    // Queue every node whose parent is on the map but not yet placed; the
-    // loop below places parents before children (retries until progress).
-    const queue: string[] = [];
-    for (const node of nodes) {
-      const p = parents.get(node.id);
-      if (p && byId.has(p) && !map.has(node.id)) queue.push(node.id);
-    }
-    // Roots of the forest (branch anchors) already have positions above;
-    // anything whose parent is still unplaced retries on the next pass.
-    let progress = true;
-    while (progress) {
-      progress = false;
-      for (const id of queue) {
-        if (map.has(id)) continue;
-        const p = parents.get(id)!;
-        const pp = map.get(p);
-        if (!pp) continue;
-        const siblings = kids.get(p)!;
-        const idx = siblings.indexOf(id);
-        // Direction from the map center through the parent (outward ray).
-        let dir = Math.atan2(pp.y - CY, pp.x - CX);
-        if (Math.hypot(pp.x - CX, pp.y - CY) < 1) dir = -Math.PI / 2;
-        // Fan siblings around the outward ray; the fan WIDENS and the
-        // distance GROWS with the number of children, so a big expansion
-        // (dozens of symbols) reads as an open grid outside the circle
-        // instead of a collapsed dot. Cluster distance scales with the
-        // layout radius so the radius slider spreads branches too.
-        const spread = Math.min(
-          Math.PI * 1.6,
-          Math.PI * (0.45 + 0.16 * siblings.length),
-        );
-        const step = siblings.length > 1 ? spread / (siblings.length - 1) : 0;
+
+    // Place children of `pid` as a LOCAL GRAPH around the parent (Obsidian
+    // local-graph look): an even circle centered on the parent, sized so
+    // nodes never overlap, biased to the side away from the map center.
+    const placeChildren = (pid: string) => {
+      const list = kids.get(pid);
+      if (!list || list.length === 0) return;
+      const pp = map.get(pid)!;
+      const pDist = Math.hypot(pp.x - CX, pp.y - CY);
+      // Circle radius grows with the child count: circumference must fit
+      // every node with its label (Obsidian never overlaps neighbors).
+      const ring =
+        Math.max(95, (list.length * (NODE_MIN_DIST + 6)) / (2 * Math.PI)) *
+        radiusK;
+      // Outward direction from the map center through the parent; a node
+      // near the center gets no bias and uses the full circle.
+      const dir = pDist < 20 ? -Math.PI / 2 : Math.atan2(pp.y - CY, pp.x - CX);
+      // On the big ring: open a 260° fan OUTSIDE the circle; deep inside a
+      // branch: full 360° around the parent, like Obsidian.
+      const onBigRing = pDist > radius * 0.5;
+      const spread = onBigRing && list.length > 1 ? Math.PI * 1.45 : Math.PI * 2;
+      const closed = !onBigRing || list.length <= 1;
+      const step =
+        list.length > 1 ? spread / (closed && !onBigRing ? list.length : list.length - 1) : 0;
+      list.forEach((id, i) => {
+        // Full circle: offset each node by the golden angle fraction so
+        // successive expansions do not stack children on identical spots.
         const angle =
-          siblings.length > 1
-            ? dir - spread / 2 + step * idx
-            : dir + Math.PI / 3; // single child: slightly off-ray, less overlap
-        const dist = (70 + 4 * siblings.length) * radiusK;
+          list.length > 1
+            ? dir - spread / 2 + step * i + (closed && !onBigRing ? step / 2 : 0)
+            : dir + Math.PI / 2;
         map.set(id, {
-          x: pp.x + dist * Math.cos(angle),
-          y: pp.y + dist * Math.sin(angle),
+          x: pp.x + ring * Math.cos(angle),
+          y: pp.y + ring * Math.sin(angle),
         });
-        progress = true;
+      });
+    };
+
+    // Deeper levels: children of branch children fan around their parent,
+    // away from the grandparent (radial tree, no overlap with the ring).
+    const placeGrandchildren = (pid: string) => {
+      const list = kids.get(pid);
+      if (!list || list.length === 0) return;
+      const pp = map.get(pid)!;
+      const gp = parents.get(pid);
+      const gpos = gp ? map.get(gp) : undefined;
+      const dir = gpos
+        ? Math.atan2(pp.y - gpos.y, pp.x - gpos.x)
+        : Math.atan2(pp.y - CY, pp.x - CX);
+      const ring =
+        Math.max(70, (list.length * (NODE_MIN_DIST + 4)) / (2 * Math.PI)) *
+        radiusK;
+      const spread = Math.min(Math.PI * 1.6, Math.PI * (0.5 + 0.12 * list.length));
+      const step = list.length > 1 ? spread / (list.length - 1) : 0;
+      list.forEach((id, i) => {
+        const angle = list.length > 1 ? dir - spread / 2 + step * i : dir;
+        map.set(id, {
+          x: pp.x + ring * Math.cos(angle),
+          y: pp.y + ring * Math.sin(angle),
+        });
+      });
+    };
+
+    // Level order: depth-1 children around each branch node, then deeper.
+    if (branch) {
+      const depth1: string[] = [];
+      for (const id of branch.nodeIds) {
+        if (kids.has(id)) {
+          const p = parents.get(id);
+          // A branch node whose parent is also in the branch is deeper.
+          if (!p || !branch.nodeIds.has(p)) depth1.push(id);
+        }
+      }
+      const done = new Set<string>();
+      let frontier = depth1;
+      for (let level = 0; level < 6 && frontier.length > 0; level += 1) {
+        const next: string[] = [];
+        for (const id of frontier) {
+          if (done.has(id)) continue;
+          (level === 0 ? placeChildren : placeGrandchildren)(id);
+          done.add(id);
+          for (const c of kids.get(id) ?? []) {
+            if (branch.nodeIds.has(c)) next.push(c);
+          }
+        }
+        frontier = next;
+      }
+    } else {
+      for (const node of base) placeChildren(node.id);
+      // Any orphan children whose parent got placed meanwhile.
+      for (const node of nodes) {
+        if (map.has(node.id)) continue;
+        const p = parents.get(node.id);
+        if (p && map.has(p)) placeGrandchildren(p);
+      }
+    }
+
+    // Collision pass over branch nodes only: push overlapping neighbors
+    // apart (a few relaxation iterations — cheap, branch-sized).
+    const ids = branch ? [...branch.nodeIds].filter((id) => map.has(id)) : [];
+    for (let iter = 0; iter < 4; iter += 1) {
+      for (let i = 0; i < ids.length; i += 1) {
+        for (let j = i + 1; j < ids.length; j += 1) {
+          const pa = map.get(ids[i])!;
+          const pb = map.get(ids[j])!;
+          const dx = pb.x - pa.x;
+          const dy = pb.y - pa.y;
+          const d = Math.hypot(dx, dy);
+          if (d > 0.001 && d < NODE_MIN_DIST) {
+            const push = (NODE_MIN_DIST - d) / 2;
+            const ux = dx / d;
+            const uy = dy / d;
+            pa.x -= ux * push;
+            pa.y -= uy * push;
+            pb.x += ux * push;
+            pb.y += uy * push;
+          }
+        }
       }
     }
     return { map, ordered: nodes };
-  }, [nodes, rootId, radiusK, parentOf]);
-
-  // Selection emphasis: the selected node and its 1-hop neighbors stay at
-  // full opacity, everything else dims.
-  const emphasis = useMemo(() => {
-    if (!selectedId) return null;
-    const set = new Set<string>([selectedId]);
-    for (const e of edges) {
-      if (e.source_id === selectedId) set.add(e.target_id);
-      if (e.target_id === selectedId) set.add(e.source_id);
-    }
-    return set;
-  }, [selectedId, edges]);
-
-  // Branch tree: BFS from the focus node (selection, else neighborhood root)
-  // over the drawn edges. The edges the BFS used form a spanning tree —
-  // these are drawn as a thick accent branch (the "marker outline" the
-  // user sketches), everything else fades into the background.
-  const branch = useMemo(() => {
-    const focus = selectedId ?? rootId;
-    if (!focus) return null;
-    const adj = new Map<string, { other: string; edgeId: string }[]>();
-    for (const e of edges) {
-      if (!adj.has(e.source_id)) adj.set(e.source_id, []);
-      if (!adj.has(e.target_id)) adj.set(e.target_id, []);
-      adj.get(e.source_id)!.push({ other: e.target_id, edgeId: e.id });
-      adj.get(e.target_id)!.push({ other: e.source_id, edgeId: e.id });
-    }
-    const edgeIds = new Set<string>();
-    const nodeIds = new Set<string>([focus]);
-    const queue = [focus];
-    while (queue.length > 0) {
-      const cur = queue.shift()!;
-      for (const { other, edgeId } of adj.get(cur) ?? []) {
-        if (nodeIds.has(other)) continue;
-        nodeIds.add(other);
-        edgeIds.add(edgeId);
-        queue.push(other);
-      }
-    }
-    return { focus, edgeIds, nodeIds };
-  }, [selectedId, rootId, edges]);
+  }, [nodes, rootId, selectedId, radiusK, parentOf, branch]);
 
   const k = view.k;
   // Counter-scaled label sizes: on-screen font stays within FONT_MIN..FONT_MAX
@@ -336,6 +395,17 @@ export function CenterMap({
   const edgeStroke = clamp(3 / k, 3 / FONT_MAX, 3 / FONT_MIN);
   const labelFor = (node: NodeDto): string =>
     truncate(k > 1.5 ? node.qualified_name : node.name);
+
+  // Edges to render: while a branch is open ONLY its edges are drawn at all
+  // — background relations are not dimmed lines, they are absent (they come
+  // back when the branch closes). This keeps the DOM proportional to the
+  // branch size instead of the whole workspace.
+  const drawnEdges = useMemo(() => {
+    if (!branch) return edges;
+    return edges.filter(
+      (e) => branch.nodeIds.has(e.source_id) && branch.nodeIds.has(e.target_id),
+    );
+  }, [edges, branch]);
 
   return (
     <div className="panel center-map" aria-label="Graph map">
@@ -437,18 +507,12 @@ export function CenterMap({
         {/* Everything that pans/zooms lives in this transformed group;
             node coordinates themselves are never mutated. */}
         <g transform={`translate(${view.x} ${view.y}) scale(${k})`}>
-          {edges.map((edge) => {
+          {drawnEdges.map((edge) => {
             const a = positions.map.get(edge.source_id);
             const b = positions.map.get(edge.target_id);
             if (!a || !b) return null;
             const touches =
               edge.source_id === selectedId || edge.target_id === selectedId;
-            const onBranch = branch ? branch.edgeIds.has(edge.id) : false;
-            const dimmed = branch
-              ? !onBranch
-              : emphasis
-                ? !(emphasis.has(edge.source_id) && emphasis.has(edge.target_id))
-                : false;
             const color = EDGE_COLORS[edge.edge_type] ?? DEFAULT_EDGE_COLOR;
             // Shorten the line so the arrowhead lands at the circle border.
             const dx = b.x - a.x;
@@ -458,18 +522,18 @@ export function CenterMap({
             const x2 = b.x - (dx / len) * r;
             const y2 = b.y - (dy / len) * r;
             return (
-              <g key={edge.id} opacity={dimmed ? 0.12 : 1}>
-                {onBranch && (
-                  /* Soft glow underlay: makes the branch read as one thick
-                     marker stroke, like a hand-drawn outline. */
+              <g key={edge.id}>
+                {branch && (
+                  /* Soft glow underlay: the open branch reads as one
+                     connected local graph, like Obsidian's link lines. */
                   <line
                     x1={a.x}
                     y1={a.y}
                     x2={x2}
                     y2={y2}
                     stroke={color}
-                    strokeOpacity={0.25}
-                    strokeWidth={9 / Math.sqrt(k)}
+                    strokeOpacity={0.22}
+                    strokeWidth={8 / Math.sqrt(k)}
                     strokeLinecap="round"
                   />
                 )}
@@ -479,19 +543,17 @@ export function CenterMap({
                   x2={x2}
                   y2={y2}
                   stroke={color}
-                  strokeOpacity={onBranch ? 1 : touches ? 0.9 : 0.55}
-                  strokeWidth={
-                    (onBranch ? 4 : touches ? 2.2 : 1.2) / Math.sqrt(k)
-                  }
-                  strokeLinecap={onBranch ? "round" : undefined}
+                  strokeOpacity={branch ? (touches ? 1 : 0.85) : 0.55}
+                  strokeWidth={(branch ? (touches ? 2.6 : 1.8) : 1.2) / Math.sqrt(k)}
+                  strokeLinecap={branch ? "round" : undefined}
                   strokeDasharray={
                     edge.edge_type === "TESTS" ? "5 4" : undefined
                   }
                   markerEnd="url(#arrow)"
                 />
-                {/* Edge labels only where they matter: on the active branch
-                    or when zoomed in — otherwise 100+ labels fog the map. */}
-                {(onBranch || k >= 1.3) && (
+                {/* Edge labels only where they matter: on the open branch
+                    or when zoomed in — otherwise labels fog the map. */}
+                {(branch || k >= 1.3) && (
                   <text
                     x={(a.x + b.x) / 2}
                     y={(a.y + b.y) / 2 - 5}
@@ -512,23 +574,17 @@ export function CenterMap({
             if (!p) return null;
             const selected = node.id === selectedId;
             const isRoot = node.id === rootId;
-            const dim = branch
-              ? !branch.nodeIds.has(node.id)
-              : emphasis
-                ? !emphasis.has(node.id)
-                : false;
-            const onBranch = branch ? branch.nodeIds.has(node.id) : false;
+            const onBranch = branch ? branch.nodeIds.has(node.id) : true;
+            // Background while a branch is open: barely visible context
+            // (Obsidian dims everything the local graph does not include).
+            const dim = branch ? !onBranch : false;
             const color = KIND_COLORS[node.kind] ?? DEFAULT_COLOR;
             const r = isRoot ? 17 : 13;
-            // Label density control: with a big overview (100+ nodes) labels
-            // only appear when zoomed in or when the node belongs to the
-            // active branch — otherwise the map turns into unreadable text.
+            // Labels: never on dimmed background nodes; on the branch and
+            // on a plain overview they show when readable.
             const showLabel =
-              positions.ordered.length <= 60 ||
-              k >= 1.3 ||
-              selected ||
-              isRoot ||
-              onBranch;
+              !dim &&
+              (onBranch || positions.ordered.length <= 60 || k >= 1.3 || selected || isRoot);
             const label = labelFor(node);
             return (
               <g
@@ -541,7 +597,7 @@ export function CenterMap({
                 }}
                 role="button"
                 aria-label={node.qualified_name}
-                opacity={dim ? 0.15 : 1}
+                opacity={dim ? 0.07 : 1}
               >
                 {(selected || isRoot || onBranch) && (
                   <circle
