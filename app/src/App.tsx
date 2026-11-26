@@ -260,6 +260,9 @@ export default function App() {
       chain.unshift(cur);
       cur = parentOfRef.current.get(cur) ?? null;
     }
+    // Fresh slate: the overview reset dropped every branch node, so stale
+    // parent mappings must not leak into the replayed membership.
+    parentOfRef.current = new Map();
     for (const id of chain) await expandFrom(id, true);
   }, [loadOverview, expandFrom]);
 

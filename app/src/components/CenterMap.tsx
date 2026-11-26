@@ -225,12 +225,12 @@ export function CenterMap({
       kids.get(p)!.push(node.id);
     }
     for (const list of kids.values()) list.sort();
-    // BFS from roots of the branch forest: a parent is placed before its
-    // children, so each child can fan outward from the center->parent ray.
+    // Queue every node whose parent is on the map but not yet placed; the
+    // loop below places parents before children (retries until progress).
     const queue: string[] = [];
     for (const node of nodes) {
       const p = parents.get(node.id);
-      if (!p || !byId.has(p) || !map.has(p)) queue.push(node.id);
+      if (p && byId.has(p) && !map.has(node.id)) queue.push(node.id);
     }
     // Roots of the forest (branch anchors) already have positions above;
     // anything whose parent is still unplaced retries on the next pass.
