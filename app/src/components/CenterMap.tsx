@@ -129,6 +129,11 @@ export function CenterMap({
   // Survives pointerup so the trailing click event can be swallowed when
   // the pointer gesture was a pan, not a node click.
   const panMovedRef = useRef(false);
+  // True only while a PAN gesture holds the pointer capture. Capture must
+  // NOT be taken on pointerdown: it retargets the trailing click to the
+  // SVG root, so node onClick handlers would never fire for real mouse
+  // clicks (synthetic dispatched clicks in tests hide this).
+  const capturedRef = useRef(false);
 
   /** Convert client (screen) coordinates into viewBox units. */
   const toViewBox = useCallback((clientX: number, clientY: number) => {
@@ -176,8 +181,10 @@ export function CenterMap({
     const p = toViewBox(e.clientX, e.clientY);
     panRef.current = { sx: p.x, sy: p.y, vx: view.x, vy: view.y, moved: false };
     panMovedRef.current = false;
+    capturedRef.current = false;
     setPanning(true);
-    svgRef.current?.setPointerCapture(e.pointerId);
+    // NOTE: no setPointerCapture here — see capturedRef comment. Capture is
+    // taken lazily once the gesture is clearly a pan (in onPointerMove).
   };
 
   const onPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -191,6 +198,16 @@ export function CenterMap({
     if (Math.abs(dx) + Math.abs(dy) > 2) {
       st.moved = true;
       panMovedRef.current = true;
+      // Now it is definitely a pan: capture so the drag keeps working even
+      // when the pointer leaves the SVG bounds.
+      if (!capturedRef.current) {
+        capturedRef.current = true;
+        try {
+          svg.setPointerCapture(e.pointerId);
+        } catch {
+          /* pointer already gone */
+        }
+      }
     }
     // Screen-space delta -> viewBox units (svg is stretched to its box).
     const rect = svg.getBoundingClientRect();
@@ -203,7 +220,14 @@ export function CenterMap({
     if (!panRef.current) return;
     panRef.current = null;
     setPanning(false);
-    svgRef.current?.releasePointerCapture(e.pointerId);
+    if (capturedRef.current) {
+      capturedRef.current = false;
+      try {
+        svgRef.current?.releasePointerCapture(e.pointerId);
+      } catch {
+        /* already released */
+      }
+    }
   };
 
   // Branch membership: the focus node, its explored ancestors (parentOf
