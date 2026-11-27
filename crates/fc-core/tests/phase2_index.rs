@@ -368,13 +368,13 @@ fn unknown_language_yields_file_node_only() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fixture_ws(dir);
-    write(dir, "scripts/boss.gd", "extends CharacterBody2D\nfunc attack(): pass\n");
+    write(dir, "notes/boss.md", "extends CharacterBody2D\nfunc attack(): pass\n");
     let (conn, ws) = setup(dir);
     let r = commands::scan_workspace(&conn, &dir.display().to_string(), "", |_| {}).unwrap();
     assert_eq!(r.failed, 0, "generic adapter must not fail: {r:?}");
 
     // File node exists, no invented symbols inside it.
-    let fid = file_id(&conn, &ws, "scripts/boss.gd");
+    let fid = file_id(&conn, &ws, "notes/boss.md");
     let syms: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM nodes WHERE file_id=?1 AND kind != 'file'",

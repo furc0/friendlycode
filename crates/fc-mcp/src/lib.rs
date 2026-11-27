@@ -103,6 +103,7 @@ impl Server {
             "fc_callers" => self.tool_neighbors(&args, true),
             "fc_callees" => self.tool_neighbors(&args, false),
             "fc_source" => self.tool_source(&args),
+            "fc_reindex" => self.tool_reindex(&args),
             "fc_talk_list" => self.tool_talk_list(),
             "fc_talk_open" => self.tool_talk_open(&args),
             "fc_talk_create" => self.tool_talk_create(&args),
@@ -203,6 +204,43 @@ impl Server {
             "talk_threads": threads,
             "talk_open": open_threads,
             "last_index_activity": last_activity,
+        }))
+    }
+
+    /// Force an (incremental) rescan of the workspace right now. This is the
+    /// freshness escape hatch for agents: after godot-coop (or any external
+    /// tool) drops files on disk, an agent can make the map current in one
+    /// call instead of waiting for the app's watcher. Works even when the
+    /// desktop app is closed — the scan runs in this process on the shared DB.
+    fn tool_reindex(&self, args: &Value) -> Result<Value, RpcError> {
+        let root = match args.get("path").and_then(|v| v.as_str()) {
+            Some(p) if !p.trim().is_empty() => p.to_string(),
+            // Default: the workspace this server was launched against.
+            _ => self.workspace_path()?.to_string(),
+        };
+        let ignore_extra = args
+            .get("ignore_extra")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        // Optional AST toggle: agents can turn symbol indexing on/off here
+        // (the desktop app shows the same setting; the DB is shared).
+        if let Some(ast) = args.get("ast").and_then(|v| v.as_bool()) {
+            let mut s = storage::get_settings(&self.conn).map_err(RpcError::from_core)?;
+            if s.ast_index != ast {
+                s.ast_index = ast;
+                storage::set_settings(&self.conn, &s).map_err(RpcError::from_core)?;
+            }
+        }
+        let report = commands::scan_workspace(&self.conn, &root, ignore_extra, |_| {})
+            .map_err(RpcError::from_core)?;
+        Ok(json!({
+            "root": root,
+            "indexed": report.indexed,
+            "skipped": report.skipped,
+            "failed": report.failed,
+            "edges": report.edges,
+            "unresolved": report.unresolved.len(),
+            "duration_ms": report.duration_ms,
         }))
     }
 
@@ -554,6 +592,18 @@ pub fn tool_defs() -> Value {
             "inputSchema": node_arg(false)
         },
         {
+            "name": "fc_reindex",
+            "description": "Force an incremental rescan of the workspace NOW (near-instant after external file sync, e.g. godot-coop). Optional path (default: this server's workspace) and ignore_extra (newline globs). Returns indexed/skipped/failed/edges/duration_ms.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Workspace root to rescan (default: current)" },
+                    "ignore_extra": { "type": "string", "description": "Extra ignore globs, newline-separated" },
+                    "ast": { "type": "boolean", "description": "Enable/disable AST symbol indexing before the scan (default: leave as is)" }
+                }
+            }
+        },
+        {
             "name": "fc_talk_list",
             "description": "List Agent Talk threads (most recently active first) with state and unread counts.",
             "inputSchema": { "type": "object", "properties": {} }
@@ -702,10 +752,11 @@ mod tests {
             .handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
             .unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
             "fc_status", "fc_search", "fc_node", "fc_callers", "fc_callees", "fc_source",
+            "fc_reindex",
             "fc_talk_list", "fc_talk_open", "fc_talk_create", "fc_talk_post", "fc_talk_resolve",
             "fc_talk_watch",
         ] {
@@ -728,6 +779,39 @@ mod tests {
         assert_eq!(v["workspace_id"], "ws1");
         assert_eq!(v["nodes"], 1);
         assert_eq!(v["talk_open"], 0);
+    }
+
+    #[test]
+    fn reindex_scans_external_files_into_map() {
+        // Simulates godot-coop dropping synced files on disk: an agent calls
+        // fc_reindex and the map is current in the same call, no app needed.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("player.gd"),
+            "extends Node\nfunc take_damage():\n\tpass\n",
+        )
+        .unwrap();
+        let path = dir.path().to_str().unwrap().to_string();
+        let conn = fc_core::storage::open_db_memory().unwrap();
+        // Same resolution as main.rs does at startup (--workspace / last open).
+        let info = fc_core::commands::open_workspace(&conn, &path).unwrap();
+        let srv = Server::new(conn, Some(info.workspace_id), Some(path.clone()));
+
+        // No explicit path: reindex uses the server's workspace.
+        let v = call(&srv, "fc_reindex", json!({}));
+        assert_eq!(v["root"], path);
+        // AST indexing defaults off: files are maintained as file nodes
+        // (counted as skipped); either way the scan must cover the file.
+        assert!(
+            v["indexed"].as_u64().unwrap() + v["skipped"].as_u64().unwrap() >= 1,
+            "report: {v}"
+        );
+
+        // The map now contains the synced file.
+        let status = call(&srv, "fc_status", json!({}));
+        assert!(status["files"].as_i64().unwrap() >= 1);
+        let hits = call(&srv, "fc_search", json!({ "query": "player.gd" }));
+        assert!(hits["hits"].as_array().unwrap().iter().any(|h| h["name"] == "player.gd"));
     }
 
     #[test]

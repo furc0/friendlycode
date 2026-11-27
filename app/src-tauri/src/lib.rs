@@ -644,7 +644,9 @@ fn sync_watcher(app: &AppHandle, state: &State<'_, AppState>) {
         });
     }
 
-    // Debounce thread: coalesce events for ~1500 ms, then one rescan.
+    // Debounce thread: coalesce events for ~300 ms, then one rescan.
+    // Short window on purpose: files arriving via godot-coop sync should
+    // update the map near-instantly, while a burst of saves still coalesces.
     let app3 = app.clone();
     let spawn_res = std::thread::Builder::new()
         .name("fc-auto-refresh".into())
@@ -652,7 +654,7 @@ fn sync_watcher(app: &AppHandle, state: &State<'_, AppState>) {
             while rx.recv().is_ok() {
                 // Drain everything arriving inside the debounce window.
                 while rx
-                    .recv_timeout(std::time::Duration::from_millis(1500))
+                    .recv_timeout(std::time::Duration::from_millis(300))
                     .is_ok()
                 {}
                 rescan_for_watcher(&app3);

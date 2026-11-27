@@ -37,6 +37,14 @@ const DEFAULT_IGNORE: &str = "\
 .git/
 .svn/
 .hg/
+.godot/
+.coop/
+fc.db
+fc.db-wal
+fc.db-shm
+*.uid
+*.import
+*.gdc
 node_modules/
 vendor/
 target/
@@ -196,6 +204,27 @@ mod tests {
         assert!(r.is_ignored("pkg.egg-info/PKG-INFO"));
         assert!(r.is_ignored("tests/__pycache__/test_x.cpython-311.pyc"));
         assert!(r.is_ignored("src/.pytest_cache/v/cache/lastfailed"));
+    }
+
+    #[test]
+    fn defaults_ignore_godot_artifacts() {
+        let r = IgnoreRules::default();
+        // Godot editor cache and godot-coop sync state must never pollute the map.
+        assert!(r.is_ignored(".godot/editor/project_build_rules.cfg"));
+        assert!(r.is_ignored(".coop/sync_state.json"));
+        assert!(r.is_ignored(".coop/conflicts/donut.gd"));
+        assert!(r.is_ignored("donut.gd.uid"));
+        assert!(r.is_ignored("icon.svg.import"));
+        assert!(r.is_ignored("built/game.gdc"));
+        // A DB placed inside a workspace must never feed the watcher (no
+        // indexing feedback loop from WAL writes).
+        assert!(r.is_ignored("fc.db"));
+        assert!(r.is_ignored("fc.db-wal"));
+        assert!(r.is_ignored("fc.db-shm"));
+        // Real sources of a Godot project stay visible.
+        assert!(!r.is_ignored("donut.gd"));
+        assert!(!r.is_ignored("node_3d.tscn"));
+        assert!(!r.is_ignored("project.godot"));
     }
 
     #[test]

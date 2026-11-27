@@ -10,6 +10,7 @@
 //! generic adapter, which produces at least a file node — the graph stays
 //! honest about what it does not understand.
 
+pub mod gd;
 pub mod generic;
 pub mod python;
 pub mod rust;
@@ -98,6 +99,7 @@ impl Default for Registry {
                 Box::new(rust::RustAdapter),
                 Box::new(python::PythonAdapter),
                 Box::new(ts::TsAdapter),
+                Box::new(gd::GdAdapter),
             ],
             fallback: Box::new(generic::GenericAdapter),
         }
@@ -150,8 +152,10 @@ mod tests {
         assert_eq!(reg.adapter_for("GAME/PLAYER.PY").language(), "python");
         assert_eq!(reg.adapter_for("src/ui/App.tsx").language(), "typescript");
         assert_eq!(reg.adapter_for("src/main.ts").language(), "typescript");
+        assert_eq!(reg.adapter_for("donut.gd").language(), "gdscript");
+        assert_eq!(reg.adapter_for("DONUT.GD").language(), "gdscript");
         // Unknown language: generic fallback, never panics.
-        assert_eq!(reg.adapter_for("scripts/boss.gd").language(), "generic");
+        assert_eq!(reg.adapter_for("scripts/boss.lua").language(), "generic");
         assert_eq!(reg.adapter_for("Makefile").language(), "generic");
     }
 
