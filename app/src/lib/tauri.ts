@@ -996,6 +996,14 @@ async function mockInvoke(
         body: typeof q?.body === "string" ? q.body : "",
       });
     }
+    case "mark_agent_thread_seen": {
+      const q = (args?.query ?? args) as unknown as Partial<AgentThreadQuery>;
+      const t = mockThreads.find((x) => x.thread.id === q.thread_id);
+      if (!t) return false;
+      t.thread.unread = 0;
+      t.thread.last_seen_at = mockNow();
+      return true;
+    }
     case "set_agent_thread_state": {
       const q = (args?.query ?? args) as unknown as Partial<SetAgentThreadState>;
       return mockSetAgentThreadState({

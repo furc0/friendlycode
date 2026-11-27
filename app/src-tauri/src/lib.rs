@@ -508,6 +508,18 @@ fn post_agent_message(
     .map_err(|e| e.to_string())
 }
 
+/// Mark a thread seen without opening it (e.g. after reading via sync).
+#[tauri::command]
+fn mark_agent_thread_seen(
+    query: AgentThreadQuery,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    require_version("mark_agent_thread_seen", query.contract_version)?;
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    commands::mark_agent_thread_seen(conn, &query.thread_id).map_err(|e| e.to_string())
+}
+
 /// Resolve or reopen a thread (`open` | `resolved`).
 #[tauri::command]
 fn set_agent_thread_state(
@@ -769,6 +781,7 @@ pub fn run() {
             get_agent_thread,
             create_agent_thread,
             post_agent_message,
+            mark_agent_thread_seen,
             set_agent_thread_state,
             delete_agent_thread,
             get_settings,
