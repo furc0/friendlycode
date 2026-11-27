@@ -411,7 +411,7 @@ export function useTalkUnread(workspaceId: string | null): number {
       }
     };
     void poll();
-    const timer = window.setInterval(() => void poll(), 15000);
+    const timer = window.setInterval(() => void poll(), 5000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);

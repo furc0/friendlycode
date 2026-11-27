@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/fc-core",
+  "crates/fc-mcp",
 ]
 
 [workspace.package]

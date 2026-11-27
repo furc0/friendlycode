@@ -1,0 +1,12 @@
+[package]
+name = "fc-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FriendlyCode MCP server: codebase facts + Agent Talk over stdio JSON-RPC"
+
+[dependencies]
+fc-core = { path = "../fc-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rusqlite = { workspace = true }

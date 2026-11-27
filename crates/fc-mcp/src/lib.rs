@@ -1,0 +1,872 @@
+//! FriendlyCode MCP server core: JSON-RPC 2.0 dispatch over line-delimited
+//! stdio + the tool set (codebase facts and Agent Talk). Kept free of I/O so
+//! every path is unit-testable with an in-memory DB; `main.rs` is a thin
+//! stdin/stdout loop around [`Server::handle`].
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+
+use fc_core::commands;
+use fc_core::contract::NodeKind;
+use fc_core::storage;
+
+pub const SERVER_NAME: &str = "friendlycode";
+pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// MCP protocol version this server speaks.
+pub const PROTOCOL_VERSION: &str = "2024-11-05";
+
+// JSON-RPC error codes (spec + MCP conventions).
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+const INTERNAL_ERROR: i64 = -32603;
+
+/// RPC failure carrying a JSON-RPC code; tool-level failures additionally
+/// render as `isError` results (MCP convention: tool errors are data, not
+/// protocol errors).
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+    /// true -> return as tools/call isError payload, not a JSON-RPC error.
+    pub tool_level: bool,
+}
+
+impl RpcError {
+    fn rpc(code: i64, message: impl Into<String>) -> Self {
+        Self { code, message: message.into(), tool_level: false }
+    }
+    fn tool(message: impl Into<String>) -> Self {
+        Self { code: INTERNAL_ERROR, message: message.into(), tool_level: true }
+    }
+    fn from_core(e: fc_core::error::CoreError) -> Self {
+        RpcError::tool(e.to_string())
+    }
+}
+
+/// Connected server instance: one shared DB connection (WAL, so the desktop
+/// app and any number of MCP clients coexist) plus the resolved workspace.
+pub struct Server {
+    pub conn: Connection,
+    pub workspace_id: Option<String>,
+    pub workspace_path: Option<String>,
+}
+
+impl Server {
+    pub fn new(conn: Connection, workspace_id: Option<String>, workspace_path: Option<String>) -> Self {
+        // Coexistence with the running app: wait instead of failing on locks.
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+        Self { conn, workspace_id, workspace_path }
+    }
+
+    /// Handle one parsed JSON-RPC message. `None` = no response (notifications).
+    pub fn handle(&self, req: &Value) -> Option<Value> {
+        let id = req.get("id").cloned().filter(|v| !v.is_null());
+        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        // Notifications (no id) never get a response, known or not.
+        if id.is_none() {
+            return None;
+        }
+
+        let result = match method {
+            "initialize" => Ok(initialize_result()),
+            "ping" => Ok(json!({ "ok": true })),
+            "tools/list" => Ok(json!({ "tools": tool_defs() })),
+            "tools/call" => self.call_tool(&params),
+            "" => Err(RpcError::rpc(INVALID_REQUEST, "missing method")),
+            other => Err(RpcError::rpc(METHOD_NOT_FOUND, format!("unknown method: {other}"))),
+        };
+
+        Some(match result {
+            Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
+            Err(e) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": e.code, "message": e.message }
+            }),
+        })
+    }
+
+    fn call_tool(&self, params: &Value) -> Result<Value, RpcError> {
+        let name = params
+            .get("name")
+            .and_then(|n| n.as_str())
+            .ok_or_else(|| RpcError::rpc(INVALID_PARAMS, "tools/call requires \"name\""))?
+            .to_string();
+        let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+        let outcome = match name.as_str() {
+            "fc_status" => self.tool_status(),
+            "fc_search" => self.tool_search(&args),
+            "fc_node" => self.tool_node(&args),
+            "fc_callers" => self.tool_neighbors(&args, true),
+            "fc_callees" => self.tool_neighbors(&args, false),
+            "fc_source" => self.tool_source(&args),
+            "fc_talk_list" => self.tool_talk_list(),
+            "fc_talk_open" => self.tool_talk_open(&args),
+            "fc_talk_create" => self.tool_talk_create(&args),
+            "fc_talk_post" => self.tool_talk_post(&args),
+            "fc_talk_resolve" => self.tool_talk_resolve(&args),
+            "fc_talk_watch" => self.tool_talk_watch(&args),
+            other => {
+                return Err(RpcError::rpc(INVALID_PARAMS, format!("unknown tool: {other}")));
+            }
+        };
+
+        match outcome {
+            Ok(v) => Ok(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default() }],
+                "isError": false
+            })),
+            Err(e) => Ok(json!({
+                "content": [{ "type": "text", "text": e.message }],
+                "isError": true
+            })),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Shared helpers
+    // ------------------------------------------------------------------
+
+    fn workspace_id(&self) -> Result<&str, RpcError> {
+        self.workspace_id.as_deref().ok_or_else(|| {
+            RpcError::tool("no workspace resolved: start with --workspace <path> or open one in FriendlyCode")
+        })
+    }
+
+    fn workspace_path(&self) -> Result<&str, RpcError> {
+        self.workspace_path.as_deref().ok_or_else(|| {
+            RpcError::tool("no workspace path known: pass --workspace <path> or open a workspace in FriendlyCode")
+        })
+    }
+
+    /// Resolve a node by id, falling back to best search hit for a name or
+    /// qualified name (agents rarely know UUIDs).
+    fn resolve_node(&self, q: &str) -> Result<fc_core::contract::NodeDto, RpcError> {
+        let q = q.trim();
+        if q.is_empty() {
+            return Err(RpcError::tool("node reference must not be empty"));
+        }
+        if let Some(node) = storage::get_node(&self.conn, q).map_err(RpcError::from_core)? {
+            if node.lifecycle_state != fc_core::contract::FactState::Removed {
+                return Ok(node);
+            }
+        }
+        let hits = commands::search(&self.conn, self.workspace_id()?, q, &[], 5)
+            .map_err(RpcError::from_core)?;
+        // Prefer exact qualified-name match, then exact name, then best score.
+        let ql = q.to_lowercase();
+        let hit = hits
+            .iter()
+            .find(|h| h.node.qualified_name.to_lowercase() == ql)
+            .or_else(|| hits.iter().find(|h| h.node.name.to_lowercase() == ql))
+            .or_else(|| hits.first())
+            .ok_or_else(|| RpcError::tool(format!("no node found for \"{q}\"")))?;
+        Ok(hit.node.clone())
+    }
+
+    // ------------------------------------------------------------------
+    // Codebase tools
+    // ------------------------------------------------------------------
+
+    fn tool_status(&self) -> Result<Value, RpcError> {
+        let ws = self.workspace_id()?;
+        let count = |sql: &str| -> Result<i64, RpcError> {
+            self.conn
+                .query_row(sql, params![ws], |r| r.get::<_, i64>(0))
+                .map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))
+        };
+        let nodes = count("SELECT COUNT(*) FROM nodes WHERE workspace_id=?1 AND lifecycle_state='current'")?;
+        let edges = count("SELECT COUNT(*) FROM edges WHERE workspace_id=?1 AND fact_state='current'")?;
+        let files = count("SELECT COUNT(*) FROM files WHERE workspace_id=?1 AND lifecycle_state='current'")?;
+        let threads = count("SELECT COUNT(*) FROM agent_threads WHERE workspace_id=?1")?;
+        let open_threads =
+            count("SELECT COUNT(*) FROM agent_threads WHERE workspace_id=?1 AND state='open'")?;
+        let last_activity: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT MAX(updated_at) FROM nodes WHERE workspace_id=?1",
+                params![ws],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))?
+            .flatten();
+        Ok(json!({
+            "workspace_id": ws,
+            "root": self.workspace_path,
+            "files": files,
+            "nodes": nodes,
+            "edges": edges,
+            "talk_threads": threads,
+            "talk_open": open_threads,
+            "last_index_activity": last_activity,
+        }))
+    }
+
+    fn tool_search(&self, args: &Value) -> Result<Value, RpcError> {
+        let text = arg_str(args, "query")?;
+        let limit = arg_u32(args, "limit").unwrap_or(20).clamp(1, 100);
+        let mut kinds: Vec<NodeKind> = Vec::new();
+        if let Some(arr) = args.get("kinds").and_then(|v| v.as_array()) {
+            for k in arr {
+                let s = k.as_str().ok_or_else(|| RpcError::rpc(INVALID_PARAMS, "kinds must be strings"))?;
+                let kind: NodeKind = serde_json::from_str(&json!(s).to_string())
+                    .map_err(|_| RpcError::rpc(INVALID_PARAMS, format!("unknown kind: {s}")))?;
+                kinds.push(kind);
+            }
+        }
+        let hits = commands::search(&self.conn, self.workspace_id()?, &text, &kinds, limit)
+            .map_err(RpcError::from_core)?;
+        let out: Vec<Value> = hits
+            .into_iter()
+            .map(|h| {
+                json!({
+                    "id": h.node.id,
+                    "kind": h.node.kind,
+                    "name": h.node.name,
+                    "qualified_name": h.node.qualified_name,
+                    "language": h.node.language,
+                    "signature": h.node.signature,
+                    "score": h.score,
+                })
+            })
+            .collect();
+        Ok(json!({ "query": text, "hits": out }))
+    }
+
+    fn tool_node(&self, args: &Value) -> Result<Value, RpcError> {
+        let q = arg_str(args, "node")?;
+        let limit = arg_u32(args, "limit").unwrap_or(50).clamp(1, 200);
+        let node = self.resolve_node(&q)?;
+        let detail =
+            commands::get_node_detail(&self.conn, self.workspace_path()?, &node.id, limit)
+                .map_err(RpcError::from_core)?;
+
+        let brief = |e: &fc_core::contract::EdgeDto, outgoing: bool| -> Value {
+            let other_id = if outgoing { &e.target_id } else { &e.source_id };
+            let other = storage::get_node(&self.conn, other_id).ok().flatten();
+            json!({
+                "edge_type": e.edge_type,
+                "node_id": other_id,
+                "name": other.as_ref().map(|n| n.name.clone()),
+                "qualified_name": other.as_ref().map(|n| n.qualified_name.clone()),
+                "kind": other.as_ref().map(|n| n.kind),
+            })
+        };
+        Ok(json!({
+            "node": {
+                "id": detail.node.id,
+                "kind": detail.node.kind,
+                "name": detail.node.name,
+                "qualified_name": detail.node.qualified_name,
+                "language": detail.node.language,
+                "signature": detail.node.signature,
+                "file": detail.file.as_ref().map(|f| f.rel_path.clone()),
+                "range": detail.node.source_range,
+                "location": detail.location,
+            },
+            "note": detail.note.as_ref().map(|n| n.body.clone()),
+            "callers_incoming": detail.incoming.iter().map(|e| brief(e, false)).collect::<Vec<_>>(),
+            "callees_outgoing": detail.outgoing.iter().map(|e| brief(e, true)).collect::<Vec<_>>(),
+            "truncated": detail.truncated,
+        }))
+    }
+
+    fn tool_neighbors(&self, args: &Value, callers: bool) -> Result<Value, RpcError> {
+        let q = arg_str(args, "node")?;
+        let limit = arg_u32(args, "limit").unwrap_or(50).clamp(1, 200);
+        let node = self.resolve_node(&q)?;
+        let sql = if callers {
+            "SELECT n.id, n.kind, n.name, n.qualified_name, n.language
+             FROM edges e JOIN nodes n ON n.id = e.source_id
+             WHERE e.target_id = ?1 AND e.edge_type = 'CALLS' AND e.fact_state = 'current'
+               AND n.lifecycle_state != 'removed'
+             ORDER BY n.name LIMIT ?2"
+        } else {
+            "SELECT n.id, n.kind, n.name, n.qualified_name, n.language
+             FROM edges e JOIN nodes n ON n.id = e.target_id
+             WHERE e.source_id = ?1 AND e.edge_type = 'CALLS' AND e.fact_state = 'current'
+               AND n.lifecycle_state != 'removed'
+             ORDER BY n.name LIMIT ?2"
+        };
+        let mut stmt = self
+            .conn
+            .prepare(sql)
+            .map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))?;
+        let rows = stmt
+            .query_map(params![node.id, limit as i64], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "kind": r.get::<_, String>(1)?,
+                    "name": r.get::<_, String>(2)?,
+                    "qualified_name": r.get::<_, String>(3)?,
+                    "language": r.get::<_, Option<String>>(4)?,
+                }))
+            })
+            .map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row.map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))?);
+        }
+        Ok(json!({
+            "node": node.qualified_name,
+            "direction": if callers { "callers" } else { "callees" },
+            "count": items.len(),
+            "nodes": items,
+        }))
+    }
+
+    fn tool_source(&self, args: &Value) -> Result<Value, RpcError> {
+        let q = arg_str(args, "node")?;
+        let node = self.resolve_node(&q)?;
+        let snip = commands::get_source_snippet(&self.conn, self.workspace_path()?, &node.id)
+            .map_err(RpcError::from_core)?;
+        Ok(json!({
+            "qualified_name": node.qualified_name,
+            "rel_path": snip.rel_path,
+            "start_line": snip.start_line,
+            "end_line": snip.end_line,
+            "modified_since_index": snip.modified_since_index,
+            "text": snip.text,
+        }))
+    }
+
+    // ------------------------------------------------------------------
+    // Agent Talk tools
+    // ------------------------------------------------------------------
+
+    fn tool_talk_list(&self) -> Result<Value, RpcError> {
+        let threads = commands::list_agent_threads(&self.conn, self.workspace_id()?)
+            .map_err(RpcError::from_core)?;
+        let out: Vec<Value> = threads
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "id": t.id,
+                    "title": t.title,
+                    "author": t.author,
+                    "state": t.state,
+                    "unread": t.unread,
+                    "node_id": t.node_id,
+                    "created_at": t.created_at,
+                    "updated_at": t.updated_at,
+                })
+            })
+            .collect();
+        Ok(json!({ "threads": out }))
+    }
+
+    fn tool_talk_open(&self, args: &Value) -> Result<Value, RpcError> {
+        let thread_id = arg_str(args, "thread_id")?;
+        let found = commands::get_agent_thread(&self.conn, &thread_id).map_err(RpcError::from_core)?;
+        let (thread, messages) =
+            found.ok_or_else(|| RpcError::tool(format!("thread not found: {thread_id}")))?;
+        let msgs: Vec<Value> = messages
+            .into_iter()
+            .map(|m| {
+                json!({
+                    "id": m.id,
+                    "author": m.author,
+                    "author_kind": m.author_kind,
+                    "body": m.body,
+                    "created_at": m.created_at,
+                })
+            })
+            .collect();
+        Ok(json!({ "thread": thread, "messages": msgs }))
+    }
+
+    fn tool_talk_create(&self, args: &Value) -> Result<Value, RpcError> {
+        let title = arg_str(args, "title")?;
+        let author = arg_str(args, "author")?;
+        let body = arg_str(args, "body")?;
+        let kind = args.get("author_kind").and_then(|v| v.as_str());
+        let node_id = match args.get("node").and_then(|v| v.as_str()) {
+            Some(q) if !q.trim().is_empty() => Some(self.resolve_node(q)?.id),
+            _ => None,
+        };
+        let thread = commands::create_agent_thread(
+            &self.conn,
+            self.workspace_id()?,
+            &title,
+            &author,
+            kind,
+            node_id.as_deref(),
+            &body,
+        )
+        .map_err(RpcError::from_core)?;
+        Ok(json!({ "thread": thread }))
+    }
+
+    fn tool_talk_post(&self, args: &Value) -> Result<Value, RpcError> {
+        let thread_id = arg_str(args, "thread_id")?;
+        let author = arg_str(args, "author")?;
+        let body = arg_str(args, "body")?;
+        let kind = args.get("author_kind").and_then(|v| v.as_str());
+        let msg = commands::post_agent_message(&self.conn, &thread_id, &author, kind, &body)
+            .map_err(RpcError::from_core)?;
+        Ok(json!({ "message": msg }))
+    }
+
+    fn tool_talk_resolve(&self, args: &Value) -> Result<Value, RpcError> {
+        let thread_id = arg_str(args, "thread_id")?;
+        let state = args
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("resolved");
+        let thread = commands::set_agent_thread_state(&self.conn, &thread_id, state)
+            .map_err(RpcError::from_core)?;
+        Ok(json!({ "thread": thread }))
+    }
+
+    /// Incremental feed: every message in this workspace with rowid > `since`.
+    /// Agents keep the returned cursor and poll — one cheap query per poll,
+    /// no transcript re-reads.
+    fn tool_talk_watch(&self, args: &Value) -> Result<Value, RpcError> {
+        let since = arg_u64(args, "since").unwrap_or(0);
+        let limit = arg_u32(args, "limit").unwrap_or(50).clamp(1, 200);
+        let ws = self.workspace_id()?;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT m.rowid, m.id, m.thread_id, t.title, m.author, m.author_kind, m.body, m.created_at
+                 FROM agent_messages m
+                 JOIN agent_threads t ON t.id = m.thread_id
+                 WHERE m.rowid > ?1 AND t.workspace_id = ?2
+                 ORDER BY m.rowid LIMIT ?3",
+            )
+            .map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))?;
+        let rows = stmt
+            .query_map(params![since as i64, ws, limit as i64], |r| {
+                Ok(json!({
+                    "cursor": r.get::<_, i64>(0)?,
+                    "id": r.get::<_, String>(1)?,
+                    "thread_id": r.get::<_, String>(2)?,
+                    "thread_title": r.get::<_, String>(3)?,
+                    "author": r.get::<_, String>(4)?,
+                    "author_kind": r.get::<_, String>(5)?,
+                    "body": r.get::<_, String>(6)?,
+                    "created_at": r.get::<_, String>(7)?,
+                }))
+            })
+            .map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))?;
+        let mut messages = Vec::new();
+        let mut cursor = since;
+        for row in rows {
+            let v = row.map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))?;
+            if let Some(c) = v.get("cursor").and_then(|c| c.as_i64()) {
+                cursor = cursor.max(c as u64);
+            }
+            messages.push(v);
+        }
+        let has_more = messages.len() as u32 == limit;
+        Ok(json!({ "cursor": cursor, "messages": messages, "has_more": has_more }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Argument helpers
+// ---------------------------------------------------------------------------
+
+fn arg_str(args: &Value, key: &str) -> Result<String, RpcError> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        // Missing tool arguments are tool-level errors (isError payload),
+        // not protocol errors: the client asked a valid question badly.
+        .ok_or_else(|| RpcError::tool(format!("missing required argument: {key}")))
+}
+
+fn arg_u32(args: &Value, key: &str) -> Option<u32> {
+    args.get(key).and_then(|v| v.as_u64()).map(|v| v as u32)
+}
+
+fn arg_u64(args: &Value, key: &str) -> Option<u64> {
+    args.get(key).and_then(|v| v.as_u64())
+}
+
+fn initialize_result() -> Value {
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": { "tools": {} },
+        "serverInfo": { "name": SERVER_NAME, "version": SERVER_VERSION },
+        "instructions": "FriendlyCode: indexed codebase facts + Agent Talk. \
+            Read code with fc_search/fc_node/fc_callers/fc_callees/fc_source. \
+            Talk to other agents and the human with fc_talk_create/fc_talk_post/fc_talk_watch \
+            (keep the cursor, poll watch for new messages). Threads are shared with the \
+            FriendlyCode desktop UI in real time."
+    })
+}
+
+/// MCP `tools/list` payload: name, description, minimal JSON schema.
+pub fn tool_defs() -> Value {
+    let node_arg = |limit: bool| {
+        let mut props = json!({ "node": { "type": "string", "description": "Node id, name or qualified name" } });
+        if limit {
+            props
+                .as_object_mut()
+                .unwrap()
+                .insert("limit".into(), json!({ "type": "integer" }));
+        }
+        json!({ "type": "object", "properties": props, "required": ["node"] })
+    };
+    json!([
+        {
+            "name": "fc_status",
+            "description": "Workspace index stats: files/nodes/edges counts, open Agent Talk threads, last index activity.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "fc_search",
+            "description": "Search indexed symbols by name/qualified name/path. Optional kinds filter (function, class, method, test, constant, module, file).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "kinds": { "type": "array", "items": { "type": "string" } },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "fc_node",
+            "description": "Full detail for one node (id, name or qualified name): signature, file+range, note, incoming/outgoing edges.",
+            "inputSchema": node_arg(true)
+        },
+        {
+            "name": "fc_callers",
+            "description": "Nodes that CALL this node (one hop).",
+            "inputSchema": node_arg(true)
+        },
+        {
+            "name": "fc_callees",
+            "description": "Nodes this node CALLS (one hop).",
+            "inputSchema": node_arg(true)
+        },
+        {
+            "name": "fc_source",
+            "description": "Source lines of a node from disk (read-only, max 200 lines, flags if file changed since index).",
+            "inputSchema": node_arg(false)
+        },
+        {
+            "name": "fc_talk_list",
+            "description": "List Agent Talk threads (most recently active first) with state and unread counts.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "fc_talk_open",
+            "description": "Open one thread: full transcript (marks it seen, resets unread).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "thread_id": { "type": "string" } },
+                "required": ["thread_id"]
+            }
+        },
+        {
+            "name": "fc_talk_create",
+            "description": "Start a thread with an opening message (question to other agents / the human). Optionally anchor it to a code node.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "author": { "type": "string", "description": "Your agent name, e.g. IndexerBot" },
+                    "body": { "type": "string" },
+                    "author_kind": { "type": "string", "enum": ["agent", "human"] },
+                    "node": { "type": "string", "description": "Optional code node the question is about" }
+                },
+                "required": ["title", "author", "body"]
+            }
+        },
+        {
+            "name": "fc_talk_post",
+            "description": "Reply in a thread.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": { "type": "string" },
+                    "author": { "type": "string" },
+                    "body": { "type": "string" },
+                    "author_kind": { "type": "string", "enum": ["agent", "human"] }
+                },
+                "required": ["thread_id", "author", "body"]
+            }
+        },
+        {
+            "name": "fc_talk_resolve",
+            "description": "Close a thread (state=resolved) or reopen it (state=open).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": { "type": "string" },
+                    "state": { "type": "string", "enum": ["open", "resolved"] }
+                },
+                "required": ["thread_id"]
+            }
+        },
+        {
+            "name": "fc_talk_watch",
+            "description": "Fast incremental feed: all talk messages newer than your `since` cursor (cross-thread). Keep the returned cursor and poll. This is the low-latency way to catch replies.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since": { "type": "integer", "description": "Cursor from the previous call (0 = from the beginning)" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        }
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server() -> Server {
+        let conn = storage::open_db_memory().unwrap();
+        conn.execute(
+            "INSERT INTO workspaces (id, key, root_path, name) VALUES ('ws1','key1','C:/proj','proj')",
+            [],
+        )
+        .unwrap();
+        Server::new(conn, Some("ws1".into()), Some("C:/proj".into()))
+    }
+
+    fn seed_node(conn: &Connection, id: &str, kind: &str, name: &str, qualified: &str) {
+        conn.execute(
+            "INSERT INTO nodes (id, workspace_id, kind, canonical_key, name, qualified_name)
+             VALUES (?1,'ws1',?2,?3,?4,?5)",
+            params![id, kind, format!("sym:{qualified}"), name, qualified],
+        )
+        .unwrap();
+    }
+
+    fn call(srv: &Server, tool: &str, args: Value) -> Value {
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}});
+        let resp = srv.handle(&req).unwrap();
+        assert_eq!(
+            resp["result"]["isError"].as_bool(),
+            Some(false),
+            "tool {tool} failed: {resp}"
+        );
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn call_raw(srv: &Server, tool: &str, args: Value) -> Value {
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}});
+        srv.handle(&req).unwrap()
+    }
+
+    #[test]
+    fn initialize_handshake() {
+        let srv = server();
+        let resp = srv
+            .handle(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}))
+            .unwrap();
+        assert_eq!(resp["result"]["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(resp["result"]["serverInfo"]["name"], SERVER_NAME);
+        assert!(resp["result"]["capabilities"]["tools"].is_object());
+    }
+
+    #[test]
+    fn notifications_get_no_response() {
+        let srv = server();
+        assert!(srv
+            .handle(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .is_none());
+    }
+
+    #[test]
+    fn unknown_method_is_jsonrpc_error() {
+        let srv = server();
+        let resp = srv
+            .handle(&json!({"jsonrpc":"2.0","id":7,"method":"bogus/method"}))
+            .unwrap();
+        assert_eq!(resp["error"]["code"], METHOD_NOT_FOUND);
+        assert_eq!(resp["id"], 7);
+    }
+
+    #[test]
+    fn tools_list_exposes_all_tools() {
+        let srv = server();
+        let resp = srv
+            .handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+            .unwrap();
+        let tools = resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 12);
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        for expected in [
+            "fc_status", "fc_search", "fc_node", "fc_callers", "fc_callees", "fc_source",
+            "fc_talk_list", "fc_talk_open", "fc_talk_create", "fc_talk_post", "fc_talk_resolve",
+            "fc_talk_watch",
+        ] {
+            assert!(names.contains(&expected), "missing tool {expected}");
+        }
+    }
+
+    #[test]
+    fn unknown_tool_is_invalid_params() {
+        let srv = server();
+        let resp = call_raw(&srv, "fc_nope", json!({}));
+        assert_eq!(resp["error"]["code"], INVALID_PARAMS);
+    }
+
+    #[test]
+    fn status_counts_seeded_data() {
+        let srv = server();
+        seed_node(&srv.conn, "n1", "function", "alpha", "alpha");
+        let v = call(&srv, "fc_status", json!({}));
+        assert_eq!(v["workspace_id"], "ws1");
+        assert_eq!(v["nodes"], 1);
+        assert_eq!(v["talk_open"], 0);
+    }
+
+    #[test]
+    fn search_finds_seeded_node() {
+        let srv = server();
+        seed_node(&srv.conn, "n1", "function", "take_damage", "Player.take_damage");
+        let v = call(&srv, "fc_search", json!({"query": "take_damage"}));
+        assert_eq!(v["hits"][0]["qualified_name"], "Player.take_damage");
+        assert_eq!(v["hits"][0]["id"], "n1");
+    }
+
+    #[test]
+    fn callers_and_callees_resolve_by_qualified_name() {
+        let srv = server();
+        seed_node(&srv.conn, "a", "function", "attack", "attack");
+        seed_node(&srv.conn, "b", "method", "take_damage", "Player.take_damage");
+        srv.conn
+            .execute(
+                "INSERT INTO edges (id, workspace_id, source_id, target_id, edge_type, origin)
+                 VALUES ('e1','ws1','a','b','CALLS','parser')",
+                [],
+            )
+            .unwrap();
+        let callers = call(&srv, "fc_callers", json!({"node": "Player.take_damage"}));
+        assert_eq!(callers["count"], 1);
+        assert_eq!(callers["nodes"][0]["qualified_name"], "attack");
+        let callees = call(&srv, "fc_callees", json!({"node": "attack"}));
+        assert_eq!(callees["count"], 1);
+        assert_eq!(callees["nodes"][0]["qualified_name"], "Player.take_damage");
+    }
+
+    #[test]
+    fn missing_node_is_tool_error_not_crash() {
+        let srv = server();
+        let resp = call_raw(&srv, "fc_callers", json!({"node": "does_not_exist_xyz"}));
+        assert_eq!(resp["result"]["isError"], true);
+    }
+
+    #[test]
+    fn talk_create_post_open_flow() {
+        let srv = server();
+        seed_node(&srv.conn, "n1", "method", "take_damage", "Player.take_damage");
+        let created = call(
+            &srv,
+            "fc_talk_create",
+            json!({
+                "title": "Who calls take_damage?",
+                "author": "IndexerBot",
+                "body": "Any test coverage for Player.take_damage?",
+                "node": "Player.take_damage"
+            }),
+        );
+        let thread_id = created["thread"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created["thread"]["state"], "open");
+        assert_eq!(created["thread"]["node_id"], "n1");
+
+        let posted = call(
+            &srv,
+            "fc_talk_post",
+            json!({"thread_id": thread_id, "author": "TestRunner", "body": "Yes: test_take_damage in tests.py"}),
+        );
+        assert_eq!(posted["message"]["author"], "TestRunner");
+
+        let opened = call(&srv, "fc_talk_open", json!({"thread_id": thread_id}));
+        assert_eq!(opened["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(opened["messages"][1]["body"], "Yes: test_take_damage in tests.py");
+
+        let list = call(&srv, "fc_talk_list", json!({}));
+        assert_eq!(list["threads"].as_array().unwrap().len(), 1);
+        // Opening above marked it seen.
+        assert_eq!(list["threads"][0]["unread"], 0);
+
+        let resolved = call(&srv, "fc_talk_resolve", json!({"thread_id": thread_id}));
+        assert_eq!(resolved["thread"]["state"], "resolved");
+    }
+
+    #[test]
+    fn talk_watch_returns_only_newer_messages_with_cursor() {
+        let srv = server();
+        let created = call(
+            &srv,
+            "fc_talk_create",
+            json!({"title": "Q1", "author": "A", "body": "first"}),
+        );
+        let tid = created["thread"]["id"].as_str().unwrap().to_string();
+
+        let w0 = call(&srv, "fc_talk_watch", json!({"since": 0}));
+        assert_eq!(w0["messages"].as_array().unwrap().len(), 1);
+        let cursor = w0["cursor"].as_u64().unwrap();
+
+        // Nothing new yet.
+        let w1 = call(&srv, "fc_talk_watch", json!({"since": cursor}));
+        assert!(w1["messages"].as_array().unwrap().is_empty());
+        assert_eq!(w1["cursor"], cursor);
+
+        // A reply in the same thread and a message in another thread both show up.
+        call(&srv, "fc_talk_post", json!({"thread_id": tid, "author": "B", "body": "reply"}));
+        call(&srv, "fc_talk_create", json!({"title": "Q2", "author": "C", "body": "other thread"}));
+        let w2 = call(&srv, "fc_talk_watch", json!({"since": cursor}));
+        let msgs = w2["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["body"], "reply");
+        assert_eq!(msgs[1]["thread_title"], "Q2");
+        assert!(w2["cursor"].as_u64().unwrap() > cursor);
+    }
+
+    #[test]
+    fn talk_watch_isolates_workspaces() {
+        let srv = server();
+        srv.conn
+            .execute(
+                "INSERT INTO workspaces (id, key, root_path, name) VALUES ('ws2','key2','C:/other','other')",
+                [],
+            )
+            .unwrap();
+        // Message belongs to a ws2 thread -> invisible from ws1.
+        let conn = &srv.conn;
+        conn.execute(
+            "INSERT INTO agent_threads (id, workspace_id, title, author) VALUES ('t2','ws2','foreign','X')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_messages (id, thread_id, author, body) VALUES ('m2','t2','X','not yours')",
+            [],
+        )
+        .unwrap();
+        let w = call(&srv, "fc_talk_watch", json!({"since": 0}));
+        assert!(w["messages"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn missing_argument_is_tool_error() {
+        let srv = server();
+        let resp = call_raw(&srv, "fc_search", json!({}));
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("query"));
+    }
+}
