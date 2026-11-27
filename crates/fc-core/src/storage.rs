@@ -9,7 +9,8 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{
-    AgentMessage, AgentThread, AppSettings, EdgeDto, EdgeType, EvidenceDto, FactState, FileEntry,
+    AgentClaim, AgentMessage, AgentPresence, AgentThread, AppSettings, ClaimOutcome, EdgeDto,
+    EdgeType, EvidenceDto, FactState, FileEntry,
     NodeDto, NodeKind, NodeNote,
     Origin, SearchHit,
     SourceRange, VerificationState,
@@ -22,9 +23,10 @@ const MIGRATION_0003: &str = include_str!("../migrations/0003_settings.sql");
 const MIGRATION_0004: &str = include_str!("../migrations/0004_notes.sql");
 const MIGRATION_0005: &str = include_str!("../migrations/0005_file_mtime.sql");
 const MIGRATION_0006: &str = include_str!("../migrations/0006_agent_talk.sql");
+const MIGRATION_0007: &str = include_str!("../migrations/0007_agent_presence.sql");
 
 /// Latest schema version shipped with this build.
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 
 /// Open (or create) the index database and apply pending migrations.
 pub fn open_db(path: impl AsRef<Path>) -> Result<Connection, CoreError> {
@@ -79,6 +81,7 @@ pub fn migrate(conn: &Connection) -> Result<u32, CoreError> {
         (4, "notes", MIGRATION_0004),
         (5, "file_mtime", MIGRATION_0005),
         (6, "agent_talk", MIGRATION_0006),
+        (7, "agent_presence", MIGRATION_0007),
     ];
     for (version, name, sql) in migrations {
         if *version <= current {
@@ -458,6 +461,328 @@ pub fn delete_thread(conn: &Connection, thread_id: &str) -> Result<bool, CoreErr
     Ok(n > 0)
 }
 
+
+// ---------------------------------------------------------------------------
+// Agent presence (contract v6, migration 0007)
+// ---------------------------------------------------------------------------
+
+use crate::contract::{DEFAULT_CLAIM_TTL_SECS, MAX_CLAIM_TTL_SECS, PRESENCE_TTL_SECS};
+
+/// Normalize a workspace-relative path for claim keys: forward slashes,
+/// no leading "./" or "/", lowercase (Windows paths are case-insensitive,
+/// and the claim unit must match regardless of how the agent typed it).
+pub fn normalize_claim_path(rel_path: &str) -> String {
+    rel_path
+        .replace('\\', "/")
+        .trim()
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_lowercase()
+}
+
+fn norm_status(status: Option<&str>) -> Result<String, CoreError> {
+    match status.unwrap_or("idle").trim() {
+        "" | "idle" => Ok("idle".into()),
+        "editing" => Ok("editing".into()),
+        "asking" => Ok("asking".into()),
+        other => Err(CoreError::Parse(format!("unknown presence status: {other}"))),
+    }
+}
+
+fn norm_role(role: Option<&str>) -> Option<String> {
+    let r = role?.trim();
+    if r.is_empty() {
+        None
+    } else {
+        Some(r.chars().take(64).collect())
+    }
+}
+
+fn require_workspace(conn: &Connection, workspace_id: &str) -> Result<(), CoreError> {
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workspaces WHERE id = ?1",
+            [workspace_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    if n == 0 {
+        return Err(CoreError::NotFound(workspace_id.to_string()));
+    }
+    Ok(())
+}
+
+/// Heartbeat: register/refresh an agent's presence row. Presence exists
+/// independently of the map view — an agent that only opened a file (or
+/// nothing at all) is still visible via heartbeat + claims.
+pub fn heartbeat(
+    conn: &Connection,
+    workspace_id: &str,
+    agent: &str,
+    role: Option<&str>,
+    status: Option<&str>,
+) -> Result<AgentPresence, CoreError> {
+    require_workspace(conn, workspace_id)?;
+    let status = norm_status(status)?;
+    let role = norm_role(role);
+    conn.execute(
+        "INSERT INTO agent_presence (workspace_id, agent, role, status, last_seen_at)
+         VALUES (?1, ?2, ?3, ?4, datetime('now'))
+         ON CONFLICT(workspace_id, agent) DO UPDATE SET
+            role = COALESCE(excluded.role, agent_presence.role),
+            status = excluded.status,
+            last_seen_at = datetime('now')",
+        params![workspace_id, agent, role, status],
+    )
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    presence_of(conn, workspace_id, agent)?
+        .ok_or_else(|| CoreError::Internal("presence vanished after upsert".into()))
+}
+
+fn map_claim(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentClaim> {
+    Ok(AgentClaim {
+        path: r.get(0)?,
+        agent: r.get(1)?,
+        note: r.get(2)?,
+        claimed_at: r.get(3)?,
+        expires_at: r.get(4)?,
+        active: r.get::<_, i64>(5)? != 0,
+    })
+}
+
+const CLAIM_COLS: &str = "path, agent, note, claimed_at, expires_at, \
+     (expires_at > datetime('now'))";
+
+/// Claim a file for editing. Granted when nobody else holds an unexpired
+/// claim; re-claiming one's own file renews the TTL. On conflict the current
+/// holder is reported (name + note + expiry) so the caller can ask in talk.
+pub fn claim_file(
+    conn: &Connection,
+    workspace_id: &str,
+    agent: &str,
+    rel_path: &str,
+    note: Option<&str>,
+    ttl_secs: Option<i64>,
+) -> Result<ClaimOutcome, CoreError> {
+    require_workspace(conn, workspace_id)?;
+    let path = normalize_claim_path(rel_path);
+    if path.is_empty() {
+        return Err(CoreError::Parse("claim path must not be empty".into()));
+    }
+    let ttl = match ttl_secs {
+        None => DEFAULT_CLAIM_TTL_SECS,
+        Some(t) => t.clamp(1, MAX_CLAIM_TTL_SECS),
+    };
+    let note = note.map(|n| n.trim()).filter(|n| !n.is_empty());
+
+    // Existing unexpired claim on this path?
+    let holder: Option<AgentClaim> = conn
+        .query_row(
+            &format!(
+                "SELECT {CLAIM_COLS} FROM agent_claims \
+                 WHERE workspace_id = ?1 AND path = ?2 AND expires_at > datetime('now')"
+            ),
+            params![workspace_id, path],
+            map_claim,
+        )
+        .ok();
+    if let Some(h) = &holder {
+        if h.agent != agent {
+            return Ok(ClaimOutcome {
+                granted: false,
+                claim: h.clone(),
+                conflict: Some(h.clone()),
+            });
+        }
+    }
+
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    // A well-behaved agent works on one file at a time: drop its stale
+    // claims before taking a NEW one (re-claim of own file just renews).
+    if holder.is_none() {
+        tx.execute(
+            "DELETE FROM agent_claims WHERE workspace_id = ?1 AND agent = ?2",
+            params![workspace_id, agent],
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    }
+    tx.execute(
+        "INSERT INTO agent_claims (workspace_id, path, agent, note, claimed_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4, datetime('now'), datetime('now', '+' || ?5 || ' seconds'))
+         ON CONFLICT(workspace_id, path) DO UPDATE SET
+            agent = excluded.agent,
+            note = COALESCE(excluded.note, agent_claims.note),
+            claimed_at = datetime('now'),
+            expires_at = excluded.expires_at",
+        params![workspace_id, path, agent, note, ttl],
+    )
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    // Claiming implies editing: heartbeat the presence row so the agent is
+    // online on the map even if it never sent fc_agent_hello.
+    tx.execute(
+        "INSERT INTO agent_presence (workspace_id, agent, role, status, last_seen_at)
+         VALUES (?1, ?2, NULL, 'editing', datetime('now'))
+         ON CONFLICT(workspace_id, agent) DO UPDATE SET
+            status = 'editing',
+            last_seen_at = datetime('now')",
+        params![workspace_id, agent],
+    )
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
+
+    let claim: AgentClaim = conn.query_row(
+        &format!("SELECT {CLAIM_COLS} FROM agent_claims WHERE workspace_id = ?1 AND path = ?2"),
+        params![workspace_id, path],
+        map_claim,
+    )?;
+    Ok(ClaimOutcome {
+        granted: true,
+        claim,
+        conflict: None,
+    })
+}
+
+/// Release a claim. A claim held by another agent is never removed
+/// (returns false). True when this agent's claim existed and is gone.
+pub fn release_claim(
+    conn: &Connection,
+    workspace_id: &str,
+    agent: &str,
+    rel_path: &str,
+) -> Result<bool, CoreError> {
+    let path = normalize_claim_path(rel_path);
+    let n = conn
+        .execute(
+            "DELETE FROM agent_claims WHERE workspace_id = ?1 AND path = ?2 AND agent = ?3",
+            params![workspace_id, path, agent],
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    Ok(n > 0)
+}
+
+/// One agent's presence (heartbeat + active claims). None when unknown.
+pub fn presence_of(
+    conn: &Connection,
+    workspace_id: &str,
+    agent: &str,
+) -> Result<Option<AgentPresence>, CoreError> {
+    let row = conn
+        .query_row(
+            "SELECT agent, role, status, last_seen_at,
+                    (last_seen_at > datetime('now', ?2))
+             FROM agent_presence WHERE workspace_id = ?1 AND agent = ?3",
+            params![workspace_id, format!("-{PRESENCE_TTL_SECS} seconds"), agent],
+            |r| {
+                Ok(AgentPresence {
+                    agent: r.get(0)?,
+                    role: r.get(1)?,
+                    status: r.get(2)?,
+                    last_seen_at: r.get(3)?,
+                    online: r.get::<_, i64>(4)? != 0,
+                    claims: Vec::new(),
+                })
+            },
+        )
+        .ok();
+    match row {
+        Some(mut p) => {
+            p.claims = agent_claims(conn, workspace_id, Some(agent))?;
+            Ok(Some(p))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Active (unexpired) claims, optionally filtered by agent.
+pub fn agent_claims(
+    conn: &Connection,
+    workspace_id: &str,
+    agent: Option<&str>,
+) -> Result<Vec<AgentClaim>, CoreError> {
+    let sql = match agent {
+        Some(_) => format!(
+            "SELECT {CLAIM_COLS} FROM agent_claims \
+             WHERE workspace_id = ?1 AND agent = ?2 AND expires_at > datetime('now') \
+             ORDER BY path"
+        ),
+        None => format!(
+            "SELECT {CLAIM_COLS} FROM agent_claims \
+             WHERE workspace_id = ?1 AND expires_at > datetime('now') \
+             ORDER BY path"
+        ),
+    };
+    let mut stmt = conn.prepare(&sql).map_err(|e| CoreError::Storage(e.to_string()))?;
+    let rows = match agent {
+        Some(a) => stmt.query_map(params![workspace_id, a], map_claim),
+        None => stmt.query_map(params![workspace_id], map_claim),
+    }
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| CoreError::Storage(e.to_string()))
+}
+
+/// Snapshot for the UI: every agent that heartbeated or claimed something,
+/// with online flag and active claims (most recently seen first).
+pub fn presence_snapshot(
+    conn: &Connection,
+    workspace_id: &str,
+) -> Result<Vec<AgentPresence>, CoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT agent, role, status, last_seen_at,
+                    (last_seen_at > datetime('now', ?2))
+             FROM agent_presence WHERE workspace_id = ?1
+             ORDER BY last_seen_at DESC, agent",
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    let mut agents: Vec<AgentPresence> = stmt
+        .query_map(
+            params![workspace_id, format!("-{PRESENCE_TTL_SECS} seconds")],
+            |r| {
+                Ok(AgentPresence {
+                    agent: r.get(0)?,
+                    role: r.get(1)?,
+                    status: r.get(2)?,
+                    last_seen_at: r.get(3)?,
+                    online: r.get::<_, i64>(4)? != 0,
+                    claims: Vec::new(),
+                })
+            },
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    for p in &mut agents {
+        p.claims = agent_claims(conn, workspace_id, Some(&p.agent))?;
+    }
+    Ok(agents)
+}
+
+/// Forget an agent entirely (presence + claims). True when it existed.
+pub fn remove_presence(
+    conn: &Connection,
+    workspace_id: &str,
+    agent: &str,
+) -> Result<bool, CoreError> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    tx.execute(
+        "DELETE FROM agent_claims WHERE workspace_id = ?1 AND agent = ?2",
+        params![workspace_id, agent],
+    )
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    let n = tx
+        .execute(
+            "DELETE FROM agent_presence WHERE workspace_id = ?1 AND agent = ?2",
+            params![workspace_id, agent],
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
+    Ok(n > 0)
+}
 
 pub fn schema_version(conn: &Connection) -> Result<u32, CoreError> {
     conn.query_row(

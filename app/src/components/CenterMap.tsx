@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { EdgeDto, EdgeType, NodeDto, NodeKind } from "../types/contract";
+import type { AgentClaim, EdgeDto, EdgeType, NodeDto, NodeKind } from "../types/contract";
 import { useI18n, type TKey } from "../lib/i18n";
+import { agentColor, agentInitials, normPath } from "../lib/presence";
 
 interface Props {
   nodes: NodeDto[];
@@ -13,6 +14,11 @@ interface Props {
   parentOf?: Map<string, string>;
   /** True while the neighborhood request for the selection is in flight. */
   loading?: boolean;
+  /** Active agent claims by normalized rel path (contract v6 presence):
+   *  claimed files/symbols get a colored ring + agent initials badge.
+   *  Fetched for the whole workspace at once — markers never depend on
+   *  which node is selected or currently opened. */
+  claimsByPath?: Map<string, AgentClaim[]>;
   onSelect: (id: string, kind?: string) => void;
   onReset: () => void;
 }
@@ -111,6 +117,7 @@ export function CenterMap({
   rootId,
   parentOf,
   loading,
+  claimsByPath,
   onSelect,
   onReset,
 }: Props) {
@@ -410,6 +417,26 @@ export function CenterMap({
     return { map, ordered: nodes };
   }, [nodes, rootId, selectedId, radiusK, parentOf, branch]);
 
+  // Agent presence (contract v6): which map nodes sit on a claimed file.
+  // A file node matches by its qualified_name; a symbol matches through
+  // its owning file. Comparison is normalized (lowercase, forward slash),
+  // so claims from the core and node paths always line up.
+  const fileById = useMemo(
+    () => new Map(nodes.filter((n) => n.kind === "file").map((n) => [n.id, n])),
+    [nodes],
+  );
+  const claimsFor = useCallback(
+    (node: NodeDto): AgentClaim[] => {
+      if (!claimsByPath || claimsByPath.size === 0) return [];
+      let rel = "";
+      if (node.kind === "file") rel = node.qualified_name;
+      else if (node.file_id) rel = fileById.get(node.file_id)?.qualified_name ?? "";
+      if (!rel) return [];
+      return claimsByPath.get(normPath(rel)) ?? [];
+    },
+    [claimsByPath, fileById],
+  );
+
   const k = view.k;
   // Counter-scaled label sizes: on-screen font stays within FONT_MIN..FONT_MAX
   // regardless of zoom; the halo stroke (3px on screen) scales with the text.
@@ -604,6 +631,7 @@ export function CenterMap({
             const dim = branch ? !onBranch : false;
             const color = KIND_COLORS[node.kind] ?? DEFAULT_COLOR;
             const r = isRoot ? 17 : 13;
+            const claims = claimsFor(node);
             // Labels: never on dimmed background nodes; on the branch and
             // on a plain overview they show when readable.
             const showLabel =
@@ -644,8 +672,69 @@ export function CenterMap({
                   stroke="#0e1116"
                   strokeWidth={2 / Math.sqrt(k)}
                 >
-                  <title>{node.qualified_name}</title>
+                  <title>
+                    {claims.length > 0
+                      ? claims
+                          .map((c) =>
+                            c.note
+                              ? t("presence.tipNote", { agent: c.agent, note: c.note })
+                              : t("presence.tip", { agent: c.agent }),
+                          )
+                          .join("\n")
+                      : node.qualified_name}
+                  </title>
                 </circle>
+                {/* Presence ring: the file behind this node is claimed by
+                    an agent (contract v6). Ring color = stable hash color
+                    of the agent name. */}
+                {claims.length > 0 && (
+                  <circle
+                    cx={p.x}
+                    cy={p.y}
+                    r={r + 3.5}
+                    fill="none"
+                    stroke={agentColor(claims[0].agent)}
+                    strokeWidth={2 / Math.sqrt(k)}
+                    strokeOpacity={0.9}
+                    pointerEvents="none"
+                  />
+                )}
+                {/* Agent badge with initials (up to 3 claimants), tooltip
+                    "IndexerBot редактирует (fix collision)". */}
+                {claims.slice(0, 3).map((c, i) => {
+                  const bx = p.x + r * 0.85 + i * 9;
+                  const by = p.y - r * 0.85;
+                  const tip = c.note
+                    ? t("presence.tipNote", { agent: c.agent, note: c.note })
+                    : t("presence.tip", { agent: c.agent });
+                  return (
+                    <g key={`${c.agent}-${c.path}`} className="presence-badge">
+                      <circle
+                        cx={bx}
+                        cy={by}
+                        r={6}
+                        fill={agentColor(c.agent)}
+                        stroke="#0e1116"
+                        strokeWidth={1.5 / Math.sqrt(k)}
+                      >
+                        <title>{tip}</title>
+                      </circle>
+                      <text
+                        x={bx}
+                        y={by + 2.6}
+                        textAnchor="middle"
+                        className="presence-initials"
+                        fontSize={clamp(7 / k, 5 / k, 8 / k)}
+                      >
+                        {agentInitials(c.agent)}
+                      </text>
+                      {/* Invisible hit area so hover works on the badge. */}
+                      <circle cx={bx} cy={by} r={9} fill="transparent">
+                        <title>{tip}</title>
+                      </circle>
+                    </g>
+                  );
+                })}
                 {showLabel && (
                   <text
                     x={p.x}

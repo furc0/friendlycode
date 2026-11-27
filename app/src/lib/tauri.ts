@@ -5,7 +5,9 @@
 
 import {
   CONTRACT_VERSION,
+  type AgentClaim,
   type AgentMessage,
+  type AgentPresence,
   type AgentThread,
   type AgentThreadDetail,
   type AgentThreadQuery,
@@ -846,6 +848,92 @@ function mockDeleteAgentThread(q: AgentThreadQuery): boolean {
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Agent presence (contract v6): in-memory heartbeat + claims for mock mode
+// ---------------------------------------------------------------------------
+
+function mockClaim(
+  path: string,
+  agent: string,
+  note: string | null,
+  ttlMins: number,
+): AgentClaim {
+  const now = Date.now();
+  return {
+    path,
+    agent,
+    note,
+    claimed_at: new Date(now).toISOString(),
+    expires_at: new Date(now + ttlMins * 60_000).toISOString(),
+    active: true,
+  };
+}
+
+/** Demo presence: two editing agents with live claims, one idle asker and
+ *  one offline agent (heartbeat older than the 120 s presence TTL). */
+const mockPresence: AgentPresence[] = [
+  {
+    agent: "IndexerBot",
+    role: "indexer",
+    status: "editing",
+    last_seen_at: mockNow(),
+    online: true,
+    claims: [mockClaim("src/player.rs", "IndexerBot", "fix collision", 15)],
+  },
+  {
+    agent: "TestRunner",
+    role: "tester",
+    status: "editing",
+    last_seen_at: mockNow(),
+    online: true,
+    claims: [
+      mockClaim("tests/test_player_death.rs", "TestRunner", "assert death anim", 15),
+      mockClaim("src/health.rs", "TestRunner", null, 15),
+    ],
+  },
+  {
+    agent: "RefactorBot",
+    role: "refactorer",
+    status: "asking",
+    last_seen_at: mockNow(),
+    online: true,
+    claims: [],
+  },
+  {
+    agent: "StaleBot",
+    role: null,
+    status: "idle",
+    // Fixed old heartbeat: always offline (demonstrates the online filter).
+    last_seen_at: "2025-01-01T00:00:00Z",
+    online: false,
+    claims: [],
+  },
+];
+
+function mockPresenceList(): AgentPresence[] {
+  // Heartbeats refresh so the demo stays "online" across a session.
+  const fresh = mockNow();
+  for (const a of mockPresence) {
+    if (a.online) a.last_seen_at = fresh;
+    for (const c of a.claims) c.active = true;
+  }
+  return mockPresence.map((a) => ({ ...a, claims: [...a.claims] }));
+}
+
+function mockAgentRelease(agent: string, path: string): boolean {
+  const norm = path.replace(/\\/g, "/").toLowerCase();
+  let removed = false;
+  for (const a of mockPresence) {
+    const before = a.claims.length;
+    a.claims = a.claims.filter((c) => !(c.agent === agent && c.path === norm));
+    if (a.claims.length !== before) removed = true;
+    if (a.agent === agent && a.status === "editing" && a.claims.length === 0) {
+      a.status = "idle";
+    }
+  }
+  return removed;
+}
+
 async function mockInvoke(
   cmd: string,
   args?: Record<string, unknown>,
@@ -1018,6 +1106,15 @@ async function mockInvoke(
         contract_version: CONTRACT_VERSION,
         thread_id: typeof q?.thread_id === "string" ? q.thread_id : "",
       });
+    }
+    case "presence_list":
+      return mockPresenceList();
+    case "agent_release": {
+      const q = (args?.query ?? args) as unknown as Record<string, unknown>;
+      return mockAgentRelease(
+        typeof q?.agent === "string" ? q.agent : "",
+        typeof q?.path === "string" ? q.path : "",
+      );
     }
     default:
       throw new Error(`mock mode: unknown command "${cmd}"`);

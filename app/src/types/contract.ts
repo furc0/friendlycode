@@ -1,11 +1,11 @@
-// Hand-maintained mirror of crates/fc-core/src/contract.rs — keep in sync. CONTRACT_VERSION = 5
+// Hand-maintained mirror of crates/fc-core/src/contract.rs — keep in sync. CONTRACT_VERSION = 6
 //
 // Rules (docs/architecture/data-model.md):
 // - Every DTO is `snake_case` on the wire and carries `contract_version`.
 // - Identity is a UUID string derived from a canonical key, never a path+line.
 // - Facts (source-derived) and assertions (semantic) keep separate status enums.
 
-export const CONTRACT_VERSION = 5;
+export const CONTRACT_VERSION = 6;
 
 /** Marker for DTOs that must embed the contract version. */
 export interface Versioned {
@@ -398,6 +398,51 @@ export interface SourceSnippet {
   text: string;
   /** True when the on-disk hash differs from the indexed hash (stale view). */
   modified_since_index: boolean;
+}
+
+/**
+ * Agent presence (contract v6, migration 0007) — mirrors the Rust DTOs in
+ * crates/fc-core/src/contract.rs. Presence lives independently of the map
+ * view: an agent that only opened a file is still visible via heartbeat.
+ */
+
+/** A claim on one workspace-relative file path. */
+export interface AgentClaim {
+  /** Normalized workspace-relative path (forward slashes, lowercase). */
+  path: string;
+  agent: string;
+  note: string | null;
+  claimed_at: string;
+  expires_at: string;
+  /** Claim not yet expired. */
+  active: boolean;
+}
+
+/** One online agent: heartbeat + the files it currently claims. */
+export interface AgentPresence {
+  agent: string;
+  /** Free-form role shown in the UI ("indexer", "tester", ...). */
+  role: string | null;
+  /** "idle" | "editing" | "asking". */
+  status: string;
+  last_seen_at: string;
+  /** Heartbeat fresher than PRESENCE_TTL_SECS (120 s). */
+  online: boolean;
+  /** Non-expired claims held by this agent. */
+  claims: AgentClaim[];
+}
+
+/** Result of a claim: granted, or a conflict naming the current holder. */
+export interface ClaimOutcome {
+  granted: boolean;
+  claim: AgentClaim;
+  conflict: AgentClaim | null;
+}
+
+/** Snapshot of everyone online and what they are editing. */
+export interface PresenceSnapshot extends Versioned {
+  workspace_id: string;
+  agents: AgentPresence[];
 }
 
 export interface WorkspaceInfo {

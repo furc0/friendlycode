@@ -681,6 +681,70 @@ impl Versioned for SetAgentThreadState {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Agent presence (contract v6, migration 0007)
+// ---------------------------------------------------------------------------
+
+/// Default claim TTL in seconds (a crashed agent's claim expires and can be
+/// taken over after this). Renew by claiming again with the same agent name.
+pub const DEFAULT_CLAIM_TTL_SECS: i64 = 900;
+/// Upper bound for a requested claim TTL.
+pub const MAX_CLAIM_TTL_SECS: i64 = 3600;
+/// An agent is "online" while its heartbeat is fresher than this.
+pub const PRESENCE_TTL_SECS: i64 = 120;
+
+/// One online agent: heartbeat + the files it currently claims.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPresence {
+    pub agent: String,
+    /// Free-form role shown in the UI ("indexer", "tester", ...).
+    pub role: Option<String>,
+    /// `idle` | `editing` | `asking`.
+    pub status: String,
+    pub last_seen_at: String,
+    /// Heartbeat fresher than PRESENCE_TTL_SECS.
+    pub online: bool,
+    /// Non-expired claims held by this agent.
+    pub claims: Vec<AgentClaim>,
+}
+
+/// A claim on one workspace-relative file path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentClaim {
+    /// Normalized workspace-relative path (forward slashes, lowercase).
+    pub path: String,
+    pub agent: String,
+    pub note: Option<String>,
+    pub claimed_at: String,
+    pub expires_at: String,
+    /// Claim not yet expired.
+    pub active: bool,
+}
+
+/// Result of `claim_file`: granted, or a conflict naming the current holder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimOutcome {
+    pub granted: bool,
+    /// The claim row after the operation (held by `agent` when granted).
+    pub claim: AgentClaim,
+    /// When not granted: the active claim of another agent for this path.
+    pub conflict: Option<AgentClaim>,
+}
+
+/// Snapshot of everyone online and what they are editing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceSnapshot {
+    pub contract_version: u32,
+    pub workspace_id: String,
+    pub agents: Vec<AgentPresence>,
+}
+
+impl Versioned for PresenceSnapshot {
+    fn version(&self) -> u32 {
+        self.contract_version
+    }
+}
+
 /// Progress/cancellation events emitted by long-running operations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -789,7 +853,7 @@ mod tests {
         assert_eq!(q.file_id, "f1");
         assert_eq!(q.limit, 50);
         let json = serde_json::to_string(&FileGraphQuery::new("f1")).unwrap();
-        assert!(json.contains("\"contract_version\":5"));
+        assert!(json.contains(&format!("\"contract_version\":{}", CONTRACT_VERSION)));
         assert!(json.contains("\"file_id\":\"f1\""));
 
         let r = FileGraphResult { nodes: Vec::new(), edges: Vec::new(), truncated: true };

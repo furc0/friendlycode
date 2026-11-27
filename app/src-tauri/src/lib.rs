@@ -23,7 +23,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use fc_core::commands;
 use fc_core::contract::{
-    AgentMessage, AgentThread, AgentThreadDetail, AgentThreadQuery, AppSettings,
+    AgentMessage, AgentPresence, AgentThread, AgentThreadDetail, AgentThreadQuery, AppSettings,
     ChildrenQuery, CreateAgentThread, FileGraphQuery, FileGraphResult, IndexEvent,
     ListAgentThreads, ListFilesQuery, Neighborhood, NeighborhoodQuery, NodeDetail,
     NodeDetailQuery, NodeDto, NodeNote, NodeNoteQuery, OpenWorkspace, PostAgentMessage,
@@ -546,6 +546,56 @@ fn delete_agent_thread(
 }
 
 // ---------------------------------------------------------------------------
+// Agent presence (contract v6)
+// ---------------------------------------------------------------------------
+
+/// Tolerant shape for `presence_list`: `{ query: { workspace_id } }`.
+#[derive(Debug, Deserialize)]
+struct PresenceListQuery {
+    contract_version: u32,
+    #[serde(alias = "workspaceId")]
+    workspace_id: String,
+}
+
+/// Tolerant shape for `agent_release`: `{ query: { workspace_id, agent, path } }`.
+#[derive(Debug, Deserialize)]
+struct AgentReleaseQuery {
+    contract_version: u32,
+    #[serde(alias = "workspaceId")]
+    workspace_id: String,
+    agent: String,
+    path: String,
+}
+
+/// Who is online and which files they edit (contract v6). The UI polls this
+/// for the whole map at once — markers never depend on the selected node.
+#[tauri::command]
+fn presence_list(
+    query: PresenceListQuery,
+    state: State<'_, AppState>,
+) -> Result<Vec<AgentPresence>, String> {
+    require_version("presence_list", query.contract_version)?;
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    commands::presence_list(conn, &query.workspace_id).map_err(|e| e.to_string())
+}
+
+/// Force-release a claim (human override: hello/claim go through MCP, the
+/// human only needs to free a stuck claim). `{ query: { workspace_id, agent,
+/// path } }` -> true when a claim was removed.
+#[tauri::command]
+fn agent_release(
+    query: AgentReleaseQuery,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    require_version("agent_release", query.contract_version)?;
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    commands::agent_release(conn, &query.workspace_id, &query.agent, &query.path)
+        .map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
 // Settings + auto-refresh file-watcher (contract v3)
 // ---------------------------------------------------------------------------
 
@@ -786,6 +836,8 @@ pub fn run() {
             mark_agent_thread_seen,
             set_agent_thread_state,
             delete_agent_thread,
+            presence_list,
+            agent_release,
             get_settings,
             set_settings
         ])

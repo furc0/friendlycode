@@ -110,6 +110,10 @@ impl Server {
             "fc_talk_post" => self.tool_talk_post(&args),
             "fc_talk_resolve" => self.tool_talk_resolve(&args),
             "fc_talk_watch" => self.tool_talk_watch(&args),
+            "fc_agent_hello" => self.tool_agent_hello(&args),
+            "fc_agent_claim" => self.tool_agent_claim(&args),
+            "fc_agent_release" => self.tool_agent_release(&args),
+            "fc_presence_list" => self.tool_presence_list(),
             other => {
                 return Err(RpcError::rpc(INVALID_PARAMS, format!("unknown tool: {other}")));
             }
@@ -503,6 +507,57 @@ impl Server {
         let has_more = messages.len() as u32 == limit;
         Ok(json!({ "cursor": cursor, "messages": messages, "has_more": has_more }))
     }
+
+    // ------------------------------------------------------------------
+    // Agent presence tools (contract v6): heartbeat + file claims
+    // ------------------------------------------------------------------
+
+    /// Heartbeat: announce this agent so it appears on the presence map.
+    fn tool_agent_hello(&self, args: &Value) -> Result<Value, RpcError> {
+        let agent = arg_str(args, "agent")?;
+        let role = args.get("role").and_then(|v| v.as_str());
+        let status = args.get("status").and_then(|v| v.as_str());
+        let presence =
+            commands::agent_hello(&self.conn, self.workspace_id()?, &agent, role, status)
+                .map_err(RpcError::from_core)?;
+        serde_json::to_value(&presence).map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))
+    }
+
+    /// Claim a file before editing. Conflict -> `granted:false` + holder in
+    /// `conflict` (the agent should ask the holder via fc_talk_create).
+    fn tool_agent_claim(&self, args: &Value) -> Result<Value, RpcError> {
+        let agent = arg_str(args, "agent")?;
+        let path = arg_str(args, "path")?;
+        let note = args.get("note").and_then(|v| v.as_str());
+        let ttl_secs = arg_u64(args, "ttl_secs").map(|v| v as i64);
+        let outcome = commands::agent_claim(
+            &self.conn,
+            self.workspace_id()?,
+            &agent,
+            &path,
+            note,
+            ttl_secs,
+        )
+        .map_err(RpcError::from_core)?;
+        serde_json::to_value(&outcome).map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))
+    }
+
+    /// Release a claim after finishing edits on the file.
+    fn tool_agent_release(&self, args: &Value) -> Result<Value, RpcError> {
+        let agent = arg_str(args, "agent")?;
+        let path = arg_str(args, "path")?;
+        let released =
+            commands::agent_release(&self.conn, self.workspace_id()?, &agent, &path)
+                .map_err(RpcError::from_core)?;
+        Ok(json!({ "released": released, "agent": agent, "path": path }))
+    }
+
+    /// Who is online and which files they are editing right now.
+    fn tool_presence_list(&self) -> Result<Value, RpcError> {
+        let agents = commands::presence_list(&self.conn, self.workspace_id()?)
+            .map_err(RpcError::from_core)?;
+        Ok(json!({ "agents": agents }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -536,7 +591,10 @@ fn initialize_result() -> Value {
             Read code with fc_search/fc_node/fc_callers/fc_callees/fc_source. \
             Talk to other agents and the human with fc_talk_create/fc_talk_post/fc_talk_watch \
             (keep the cursor, poll watch for new messages). Threads are shared with the \
-            FriendlyCode desktop UI in real time."
+            FriendlyCode desktop UI in real time. \
+             Collaboration protocol: fc_agent_hello at start, fc_agent_claim BEFORE every file \
+             edit, fc_agent_release after; on claim conflict ask the holder in fc_talk_create; \
+             fc_presence_list shows who is online and what they are editing."
     })
 }
 
@@ -668,6 +726,50 @@ pub fn tool_defs() -> Value {
                     "limit": { "type": "integer" }
                 }
             }
+        },
+        {
+            "name": "fc_agent_hello",
+            "description": "Presence heartbeat: announce yourself on the agent map. Call at the START of your work and periodically (presence expires after ~2 minutes). status: idle | editing | asking.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": { "type": "string", "description": "Your agent name, e.g. IndexerBot" },
+                    "role": { "type": "string", "description": "Free-form role, e.g. indexer / tester" },
+                    "status": { "type": "string", "enum": ["idle", "editing", "asking"] }
+                },
+                "required": ["agent"]
+            }
+        },
+        {
+            "name": "fc_agent_claim",
+            "description": "Claim a file BEFORE editing it (mandatory part of the collaboration protocol). path is workspace-relative (normalized by the server). Returns {granted, claim, conflict}. If granted:false, conflict names the current holder with note and expiry: ASK the holder in fc_talk_create, do NOT edit the file silently. Release with fc_agent_release when done. Claiming also heartbeats your presence (status=editing).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": { "type": "string", "description": "Your agent name" },
+                    "path": { "type": "string", "description": "Workspace-relative file path, e.g. src/main.rs" },
+                    "note": { "type": "string", "description": "What you are doing with the file (shown to other agents on conflict)" },
+                    "ttl_secs": { "type": "integer", "description": "Claim lifetime in seconds (default 900, max 3600); expired claims can be taken over" }
+                },
+                "required": ["agent", "path"]
+            }
+        },
+        {
+            "name": "fc_agent_release",
+            "description": "Release your claim on a file after you finish editing it, so other agents can take it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": { "type": "string" },
+                    "path": { "type": "string", "description": "Workspace-relative path (same as in fc_agent_claim)" }
+                },
+                "required": ["agent", "path"]
+            }
+        },
+        {
+            "name": "fc_presence_list",
+            "description": "Presence map: every agent that heartbeated or claimed a file, with online flag, status and active file claims. Check it before starting work to see who else is in this workspace.",
+            "inputSchema": { "type": "object", "properties": {} }
         }
     ])
 }
@@ -752,13 +854,14 @@ mod tests {
             .handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
             .unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 17);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
             "fc_status", "fc_search", "fc_node", "fc_callers", "fc_callees", "fc_source",
             "fc_reindex",
             "fc_talk_list", "fc_talk_open", "fc_talk_create", "fc_talk_post", "fc_talk_resolve",
             "fc_talk_watch",
+            "fc_agent_hello", "fc_agent_claim", "fc_agent_release", "fc_presence_list",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
@@ -941,6 +1044,76 @@ mod tests {
         .unwrap();
         let w = call(&srv, "fc_talk_watch", json!({"since": 0}));
         assert!(w["messages"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn presence_hello_claim_release_flow() {
+        let srv = server();
+
+        // hello -> agent is online on the presence map.
+        let hello = call(&srv, "fc_agent_hello", json!({"agent": "Alice", "role": "dev", "status": "idle"}));
+        assert_eq!(hello["agent"], "Alice");
+        assert_eq!(hello["role"], "dev");
+        assert_eq!(hello["status"], "idle");
+        assert_eq!(hello["online"], true);
+
+        let list = call(&srv, "fc_presence_list", json!({}));
+        let agents = list["agents"].as_array().unwrap();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0]["agent"], "Alice");
+        assert_eq!(agents[0]["online"], true);
+
+        // Alice claims a file; Bob's claim of the same file conflicts.
+        let a = call(&srv, "fc_agent_claim", json!({"agent": "Alice", "path": "src/app.rs", "note": "refactor"}));
+        assert_eq!(a["granted"], true);
+        assert_eq!(a["claim"]["path"], "src/app.rs");
+        assert!(a["conflict"].is_null());
+
+        let b = call(&srv, "fc_agent_claim", json!({"agent": "Bob", "path": "src/app.rs"}));
+        assert_eq!(b["granted"], false);
+        assert_eq!(b["conflict"]["agent"], "Alice");
+        assert_eq!(b["conflict"]["note"], "refactor");
+
+        // Presence map shows what Alice is editing.
+        let list = call(&srv, "fc_presence_list", json!({}));
+        let alice = list["agents"].as_array().unwrap().iter().find(|a| a["agent"] == "Alice").unwrap();
+        assert_eq!(alice["claims"].as_array().unwrap().len(), 1);
+        assert_eq!(alice["claims"][0]["path"], "src/app.rs");
+
+        // Alice releases -> Bob can take the file.
+        let rel = call(&srv, "fc_agent_release", json!({"agent": "Alice", "path": "src/app.rs"}));
+        assert_eq!(rel["released"], true);
+        let b2 = call(&srv, "fc_agent_claim", json!({"agent": "Bob", "path": "src/app.rs", "ttl_secs": 60}));
+        assert_eq!(b2["granted"], true);
+
+        // Releasing a claim that is not yours (or already gone): released:false, no error.
+        let rel2 = call(&srv, "fc_agent_release", json!({"agent": "Alice", "path": "src/app.rs"}));
+        assert_eq!(rel2["released"], false);
+    }
+
+    #[test]
+    fn claim_auto_heartbeats_without_hello() {
+        // An agent that never sent fc_agent_hello still appears on the map
+        // after fc_agent_claim (claiming implies editing).
+        let srv = server();
+        let c = call(&srv, "fc_agent_claim", json!({"agent": "Carol", "path": "./README.md"}));
+        assert_eq!(c["granted"], true);
+        // Path is normalized: "./README.md" -> "readme.md".
+        assert_eq!(c["claim"]["path"], "readme.md");
+
+        let list = call(&srv, "fc_presence_list", json!({}));
+        let agents = list["agents"].as_array().unwrap();
+        let carol = agents.iter().find(|a| a["agent"] == "Carol").expect("Carol on map");
+        assert_eq!(carol["online"], true);
+        assert_eq!(carol["status"], "editing");
+        assert_eq!(carol["claims"][0]["path"], "readme.md");
+    }
+
+    #[test]
+    fn presence_bad_status_is_tool_error() {
+        let srv = server();
+        let resp = call_raw(&srv, "fc_agent_hello", json!({"agent": "X", "status": "sleeping"}));
+        assert_eq!(resp["result"]["isError"], true);
     }
 
     #[test]

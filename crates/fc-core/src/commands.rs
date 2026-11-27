@@ -5,8 +5,8 @@
 use rusqlite::Connection;
 
 use crate::contract::{
-    AgentMessage, AgentThread, AppSettings, EditorTarget, IndexEvent, Neighborhood, NodeDetail,
-    NodeNote, SearchHit, SourceSnippet, WorkspaceInfo,
+    AgentMessage, AgentPresence, AgentThread, AppSettings, ClaimOutcome, EditorTarget, IndexEvent,
+    Neighborhood, NodeDetail, NodeNote, SearchHit, SourceSnippet, WorkspaceInfo,
 };
 use crate::error::CoreError;
 use crate::ignore::IgnoreRules;
@@ -389,6 +389,56 @@ pub fn set_agent_thread_state(
 /// Delete a thread with its transcript. True when it existed.
 pub fn delete_agent_thread(conn: &Connection, thread_id: &str) -> Result<bool, CoreError> {
     storage::delete_thread(conn, thread_id)
+}
+
+// ---------------------------------------------------------------------------
+// Agent presence (contract v6): heartbeat + file claims
+// ---------------------------------------------------------------------------
+
+/// Heartbeat / announce an agent (fc_agent_hello). Presence is independent
+/// of the map view: an agent that only opened a file is still visible.
+pub fn agent_hello(
+    conn: &Connection,
+    workspace_id: &str,
+    agent: &str,
+    role: Option<&str>,
+    status: Option<&str>,
+) -> Result<AgentPresence, CoreError> {
+    let agent = clean_author(agent)?;
+    storage::heartbeat(conn, workspace_id, &agent, role, status)
+}
+
+/// Claim a file before editing it (fc_agent_claim). On conflict the current
+/// holder is returned — the agent should ask about it in Agent Talk.
+pub fn agent_claim(
+    conn: &Connection,
+    workspace_id: &str,
+    agent: &str,
+    rel_path: &str,
+    note: Option<&str>,
+    ttl_secs: Option<i64>,
+) -> Result<ClaimOutcome, CoreError> {
+    let agent = clean_author(agent)?;
+    storage::claim_file(conn, workspace_id, &agent, rel_path, note, ttl_secs)
+}
+
+/// Release a previously claimed file (fc_agent_release).
+pub fn agent_release(
+    conn: &Connection,
+    workspace_id: &str,
+    agent: &str,
+    rel_path: &str,
+) -> Result<bool, CoreError> {
+    let agent = clean_author(agent)?;
+    storage::release_claim(conn, workspace_id, &agent, rel_path)
+}
+
+/// Who is online and what they are editing (fc_presence_list).
+pub fn presence_list(
+    conn: &Connection,
+    workspace_id: &str,
+) -> Result<Vec<AgentPresence>, CoreError> {
+    storage::presence_snapshot(conn, workspace_id)
 }
 
 /// Max lines returned by get_source_snippet (UI panel bound).

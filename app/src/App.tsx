@@ -28,12 +28,13 @@ const DEFAULT_SETTINGS: AppSettings = {
   auto_refresh: true,
 };
 import { invoke, isTauri, listenIndexEvent, MOCK_EDGES, MOCK_NODES } from "./lib/tauri";
+import { usePresence } from "./lib/presence";
 import { useI18n } from "./lib/i18n";
 import { LeftPanel } from "./components/LeftPanel";
 import { CenterMap } from "./components/CenterMap";
 import { RightPanel } from "./components/RightPanel";
 import { BottomPanel, type TimedEvent } from "./components/BottomPanel";
-import { AgentTalk, useTalkUnread } from "./components/AgentTalk";
+import { AgentTalk, useTalkUnread, type TalkTab } from "./components/AgentTalk";
 
 const WORKSPACE_PATH = "C:/mock/game";
 
@@ -85,9 +86,20 @@ export default function App() {
   const [talkOpen, setTalkOpen] = useState(
     () =>
       typeof window !== "undefined" &&
-      new URLSearchParams(window.location.search).get("talk") === "1",
+      (new URLSearchParams(window.location.search).get("talk") === "1" ||
+        new URLSearchParams(window.location.search).get("ptab") === "online"),
   );
   const talkUnread = useTalkUnread(workspace?.workspace_id ?? null);
+  // Agent presence (contract v6): who is online and which files they edit.
+  // Polled for the whole workspace (5 s) — map markers and the header
+  // indicator work regardless of the selected node or the dialog state.
+  const presence = usePresence(workspace?.workspace_id ?? null);
+  const [talkTab, setTalkTab] = useState<TalkTab>(
+    typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("ptab") === "online"
+      ? "online"
+      : "threads",
+  );
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   // Files related to the selected symbol (its file + incoming/outgoing
   // endpoints' files) — drives the highlight/branch expansion in LeftPanel.
@@ -724,7 +736,10 @@ export default function App() {
           )}
           <button
             className="btn"
-            onClick={() => setTalkOpen(true)}
+            onClick={() => {
+              setTalkTab("threads");
+              setTalkOpen(true);
+            }}
             title={t("talk.btnTitle")}
             data-testid="talk-open"
           >
@@ -734,6 +749,21 @@ export default function App() {
                 {talkUnread}
               </span>
             )}
+          </button>
+          <button
+            className="btn"
+            onClick={() => {
+              setTalkTab("online");
+              setTalkOpen(true);
+            }}
+            title={t("presence.btnTitle")}
+            data-testid="presence-open"
+          >
+            <span
+              className={`presence-dot ${presence.onlineCount > 0 ? "on" : "off"}`}
+              aria-hidden="true"
+            />
+            {t("presence.btn", { n: presence.onlineCount })}
           </button>
           <button
             className="btn"
@@ -830,6 +860,7 @@ export default function App() {
             rootId={rootId}
             parentOf={parentOf}
             loading={neighborhoodBusy}
+            claimsByPath={presence.claimsByPath}
             onSelect={(id: string, kind?: string) =>
               // A node that arrived with an expansion lives INSIDE the
               // branch: clicking it drills deeper (the explored path stays).
@@ -890,6 +921,9 @@ export default function App() {
         anchorNodeName={
           selectedId ? nodes.find((n) => n.id === selectedId)?.qualified_name ?? null : null
         }
+        presence={presence}
+        tab={talkTab}
+        onTab={setTalkTab}
       />
       {helpOpen && (
         <div

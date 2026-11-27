@@ -7,6 +7,14 @@ import {
 } from "../types/contract";
 import { invoke } from "../lib/tauri";
 import { useI18n } from "../lib/i18n";
+import {
+  activeClaims,
+  agentColor,
+  agentInitials,
+  releaseClaim,
+  seenSeconds,
+  type PresenceState,
+} from "../lib/presence";
 
 interface Props {
   /** Open/close the dialog. */
@@ -18,7 +26,14 @@ interface Props {
   /** Node currently selected on the map — offered as the thread anchor. */
   anchorNodeId: string | null;
   anchorNodeName: string | null;
+  /** Live agent presence (contract v6) polled by App for the whole app. */
+  presence: PresenceState;
+  /** Which dialog tab is shown (App switches it from the header badge). */
+  tab: TalkTab;
+  onTab: (tab: TalkTab) => void;
 }
+
+export type TalkTab = "threads" | "online";
 
 /** Display name of the local human user (persisted across sessions). */
 const AUTHOR_KEY = "fc.talk.author";
@@ -35,6 +50,9 @@ export function AgentTalk({
   initialThreadId,
   anchorNodeId,
   anchorNodeName,
+  presence,
+  tab,
+  onTab,
 }: Props) {
   const { t } = useI18n();
   const [threads, setThreads] = useState<AgentThread[]>([]);
@@ -192,6 +210,27 @@ export function AgentTalk({
   );
   void totalUnread; // badge lives in App header; kept for future use
 
+  /** Force-refresh presence when the online tab opens. */
+  useEffect(() => {
+    if (open && tab === "online") void presence.refresh();
+    // Refresh only on tab/dialog changes, not on every presence tick.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, tab]);
+
+  const release = useCallback(
+    async (agent: string, path: string) => {
+      if (!workspaceId) return;
+      setError(null);
+      try {
+        await releaseClaim(workspaceId, agent, path);
+        await presence.refresh();
+      } catch (e) {
+        setError(String(e));
+      }
+    },
+    [workspaceId, presence],
+  );
+
   if (!open) return null;
 
   return (
@@ -206,7 +245,32 @@ export function AgentTalk({
       <div className="help-card talk-card" onClick={(e) => e.stopPropagation()}>
         <div className="talk-head">
           <h2>{t("talk.title")}</h2>
-          {!detail && !creating && (
+          <div className="talk-tabs" role="tablist">
+            <button
+              className={`btn talk-tab${tab === "threads" ? " talk-tab-active" : ""}`}
+              onClick={() => onTab("threads")}
+              role="tab"
+              aria-selected={tab === "threads"}
+              data-testid="talk-tab-threads"
+            >
+              {t("talk.tab.threads")}
+            </button>
+            <button
+              className={`btn talk-tab${tab === "online" ? " talk-tab-active" : ""}`}
+              onClick={() => onTab("online")}
+              role="tab"
+              aria-selected={tab === "online"}
+              data-testid="talk-tab-online"
+            >
+              {t("talk.tab.online")}
+              {presence.onlineCount > 0 && (
+                <span className="talk-badge" data-testid="online-count">
+                  {presence.onlineCount}
+                </span>
+              )}
+            </button>
+          </div>
+          {tab === "threads" && !detail && !creating && (
             <button
               className="btn btn-primary"
               onClick={() => setCreating(true)}
@@ -216,7 +280,7 @@ export function AgentTalk({
               {t("talk.new")}
             </button>
           )}
-          {(detail || creating) && (
+          {tab === "threads" && (detail || creating) && (
             <button
               className="btn"
               onClick={() => {
@@ -233,10 +297,69 @@ export function AgentTalk({
             ✕
           </button>
         </div>
-        <p className="hint">{t("talk.subtitle")}</p>
+        <p className="hint">
+          {tab === "online" ? t("presence.subtitle") : t("talk.subtitle")}
+        </p>
         {error && <div className="error">{t("talk.err", { msg: error })}</div>}
 
-        {creating ? (
+        {tab === "online" ? (
+          <div className="presence-panel" data-testid="presence-panel">
+            {presence.agents.length === 0 ? (
+              <p className="hint" data-testid="presence-empty">
+                {t("presence.empty")}
+              </p>
+            ) : (
+              <ul className="presence-list">
+                {presence.agents.map((a) => (
+                  <li key={a.agent} className="presence-item" data-testid={`presence-${a.agent}`}>
+                    <span
+                      className="presence-avatar"
+                      style={{ background: agentColor(a.agent) }}
+                      aria-hidden="true"
+                    >
+                      {agentInitials(a.agent)}
+                    </span>
+                    <span className="presence-main">
+                      <span className="presence-name">
+                        {a.agent}
+                        <span className={`presence-dot ${a.online ? "on" : "off"}`} aria-hidden="true" />
+                        <span className="presence-status">
+                          {t(
+                            a.status === "editing"
+                              ? "presence.status.editing"
+                              : a.status === "asking"
+                                ? "presence.status.asking"
+                                : "presence.status.idle",
+                          )}
+                        </span>
+                        {a.role && <span className="presence-role mono">{a.role}</span>}
+                      </span>
+                      <span className="presence-meta mono">
+                        {t("presence.seen", { n: seenSeconds(a.last_seen_at) })}
+                      </span>
+                    </span>
+                    <span className="presence-claims">
+                      {activeClaims(a).map((c) => (
+                        <span key={c.path} className="presence-claim mono">
+                          {c.note ? <em title={c.note}>{c.path}</em> : c.path}
+                          <button
+                            className="btn presence-release"
+                            onClick={() => void release(a.agent, c.path)}
+                            disabled={!workspaceId}
+                            title={t("presence.releaseTitle")}
+                            data-testid={`release-${a.agent}-${c.path}`}
+                          >
+                            {t("presence.release")}
+                          </button>
+                        </span>
+                      ))}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        ) : creating ? (
           <div className="talk-create" data-testid="talk-create">
             <input
               className="talk-input"
