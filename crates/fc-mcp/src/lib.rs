@@ -872,7 +872,7 @@ pub fn tool_defs() -> Value {
         },
         {
             "name": "fc_agent_answer",
-            "description": "Answer a pending request with a BINDING verdict — the asker MUST comply. allow: proceed. deny: forbidden forever, the claim stays blocked. allow_with_limits: proceed only within the `limits` text (binding restrictions, surfaced in the claim's reason). wait_until: blocked until the ISO timestamp `wait_until` (\"YYYY-MM-DD HH:MM:SS\", UTC) passes. wait_until_done: blocked until the answerer calls fc_request_fulfill (needs `wait_task` describing the blocking task). Only pending requests can be answered.",
+            "description": "Answer a pending request with a BINDING verdict — the asker MUST comply. allow: proceed. deny: forbidden — the claim stays blocked until the asker re-asks (fc_agent_ask) and gets a granting verdict. allow_with_limits: proceed only within the `limits` text (binding restrictions, surfaced in the claim's reason). wait_until: blocked until the ISO timestamp `wait_until` (\"YYYY-MM-DD HH:MM:SS\", UTC) passes. wait_until_done: blocked until the answerer calls fc_request_fulfill (needs `wait_task` describing the blocking task). Only pending requests can be answered. The most recent answered verdict on a path decides.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
