@@ -1,0 +1,137 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.37s
+     Running unittests src\lib.rs (target\debug\build\fc-core/d80cc22cb28f901d\out\fc_core-d80cc22cb28f901d.exe)
+
+running 44 tests
+test contract::tests::edge_type_is_screaming_snake ... ok
+test contract::tests::app_settings_defaults_and_wire_shape ... ok
+test contract::tests::dto_roundtrips_snake_case ... ok
+test error::tests::diagnostics_carry_path_and_retry_flag ... ok
+test contract::tests::file_graph_dtos_roundtrip_snake_case ... ok
+test contract::tests::phase3_dtos_roundtrip_snake_case ... ok
+test contract::tests::fact_and_verification_states_are_distinct_enums ... ok
+test hash::tests::hash_is_stable_and_hex64 ... ok
+test identity::tests::file_key_normalizes_separators_and_dot_prefix ... ok
+test identity::tests::node_ids_are_deterministic ... ok
+test ignore::tests::source_files_pass ... ok
+test lang::generic::tests::generic_parse_is_empty_and_ok ... ok
+test ignore::tests::custom_patterns_add ... ok
+test identity::tests::rename_changes_key_not_id_of_old_symbol ... ok
+test ignore::tests::defaults_ignore_vendor_and_binaries ... ok
+test lang::python::tests::async_def_is_a_function ... ok
+test lang::python::tests::self_and_class_calls_resolve_to_class_scope ... ok
+test lang::python::tests::imports_are_captured ... ok
+test lang::python::tests::extracts_declarations_with_qualified_names ... ok
+test lang::python::tests::lowercase_module_assignment_is_not_a_constant ... ok
+test lang::python::tests::references_carry_evidence_ranges ... ok
+test lang::python::tests::syntax_errors_are_flagged_not_panicking ... ok
+test lang::python::tests::kinds_are_assigned_like_rust_adapter ... ok
+test lang::python::tests::test_name_heuristic_is_precise ... ok
+test lang::rust::tests::call_forms_are_normalized ... ok
+test lang::rust::tests::syntax_errors_are_flagged_not_panicking ... ok
+test lang::python::tests::call_forms_are_normalized ... ok
+test lang::rust::tests::self_calls_resolve_to_impl_type ... ok
+test lang::rust::tests::extracts_declarations_with_qualified_names ... ok
+test lang::tests::registry_routes_by_extension_with_fallback ... ok
+test lang::tests::extension_helper ... ok
+test lang::rust::tests::test_attribute_marks_test_kind ... ok
+test lang::rust::tests::imports_are_captured ... ok
+test workspace::tests::open_missing_dir_fails ... ok
+test storage::tests::all_expected_tables_exist ... ok
+test workspace::tests::open_validates_and_canonicalizes ... ok
+test storage::tests::removed_nodes_are_tombstoned_not_deleted ... ok
+test storage::tests::migrations_apply_once_and_are_idempotent ... ok
+test storage::search_kind_tests::search_filters_by_kinds_when_given ... ok
+test workspace::tests::scan_skips_ignored_and_is_sorted ... ok
+test workspace::tests::traversal_is_refused ... ok
+test storage::tests::graph_overview_falls_back_to_files_when_ast_off ... ok
+test storage::tests::upsert_and_search_roundtrip ... ok
+test storage::tests::graph_overview_ranks_by_degree_and_caps_limit ... ok
+
+test result: ok. 44 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running tests\phase2_index.rs (target\debug\build\fc-core/ab5a76856d5f660b\out\phase2_index-ab5a76856d5f660b.exe)
+
+running 13 tests
+test node_kinds_map_roundtrip ... ok
+test duplicate_qualified_names_attribute_edges_per_file ... ok
+test phase2_full_index_produces_stable_graph ... ok
+test deleted_file_is_tombstoned_not_erased ... ok
+test suffix_match_respects_segment_boundary ... ok
+test ambiguous_calls_are_diagnostics_not_edges ... ok
+test edge_ids_are_stable_across_reindex ... ok
+test restored_file_revives_nodes_even_with_same_hash ... ok
+test repeated_index_is_idempotent ... ok
+test unresolved_ref_resolves_when_callee_appears_later ... ok
+test edit_updates_graph_and_removes_gone_symbols ... ok
+test syntax_error_keeps_last_known_good ... ok
+test unknown_language_yields_file_node_only ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+     Running tests\phase3_nav.rs (target\debug\build\fc-core/fdba29ad66bf73fb\out\phase3_nav-fdba29ad66bf73fb.exe)
+
+running 9 tests
+test snippet_truncates_very_long_nodes ... ok
+test list_files_is_sorted_and_counts_symbols ... ok
+test neighborhood_honors_depth_beyond_one_hop ... ok
+test source_snippet_reads_disk_and_detects_unindexed_edits ... ok
+test list_children_drills_down_file_and_nested_module ... ok
+test removed_files_stay_listed_as_tombstones ... ok
+test node_detail_carries_incoming_calls_with_evidence_and_location ... ok
+test tampered_rel_path_cannot_escape_workspace ... ok
+test unknown_ids_return_not_found ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+
+     Running tests\phase4_settings.rs (target\debug\build\fc-core/36abaafdd90a706a\out\phase4_settings-36abaafdd90a706a.exe)
+
+running 7 tests
+test settings_roundtrip_and_apply ... ok
+test settings_default_to_ast_off_auto_refresh_on ... ok
+test ast_off_tombstones_symbols_from_previous_ast_scan ... ok
+test scan_with_ast_off_keeps_only_file_nodes ... ok
+test ast_on_after_off_forces_reparse_and_restores_graph ... ok
+test ast_off_then_on_survives_file_edits_between_switches ... ok
+test settings_survive_reopen_of_same_db ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s
+
+     Running tests\phase5_file_graph.rs (target\debug\build\fc-core/1362b36d3cb09700\out\phase5_file_graph-1362b36d3cb09700.exe)
+
+running 5 tests
+test file_graph_limit_truncates_edges ... ok
+test file_graph_file_only_index_returns_file_node_alone ... ok
+test file_graph_includes_incoming_edges_from_other_files ... ok
+test file_graph_returns_symbols_edges_and_external_endpoints ... ok
+test file_graph_tombstoned_file_is_empty_and_unknown_is_error ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running tests\phase6_notes.rs (target\debug\build\fc-core/274ac82d5bd0e283\out\phase6_notes-274ac82d5bd0e283.exe)
+
+running 5 tests
+test blank_body_deletes_and_unknown_node_rejected ... ok
+test node_detail_carries_note ... ok
+test rescan_preserves_notes ... ok
+test note_crud_roundtrip ... ok
+test notes_survive_db_reopen ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.13s
+
+     Running tests\python_index.rs (target\debug\build\fc-core/0872c045d7210a10\out\python_index-0872c045d7210a10.exe)
+
+running 5 tests
+test python_registry_routes_py_only ... ok
+test python_ambiguous_calls_are_diagnostics_not_edges ... ok
+test python_index_produces_nodes_and_edges ... ok
+test python_syntax_error_keeps_last_known_good ... ok
+test python_reindex_is_incremental ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+   Doc-tests fc_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

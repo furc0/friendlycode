@@ -117,6 +117,8 @@ fn canonical_key(path: &Path) -> String {
 pub struct ScannedFile {
     pub rel_path: String,
     pub size_bytes: u64,
+    /// Last modification time, ms since UNIX epoch (0 when unknown).
+    pub mtime_ms: i64,
 }
 
 /// Read-only workspace scan: enumerate files honoring ignore rules.
@@ -153,7 +155,13 @@ fn scan_into(base: &Path, dir: &Path, rules: &IgnoreRules, out: &mut Vec<Scanned
             }
             scan_into(base, &path, rules, out);
         } else if meta.is_file() && !rules.is_ignored(&rel) {
-            out.push(ScannedFile { rel_path: rel, size_bytes: meta.len() });
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            out.push(ScannedFile { rel_path: rel, size_bytes: meta.len(), mtime_ms });
         }
     }
 }

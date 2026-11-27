@@ -198,7 +198,11 @@ fn notes_survive_db_reopen() {
     let id;
     {
         let conn = storage::open_db(&db).unwrap();
-        assert_eq!(storage::schema_version(&conn).unwrap(), 4, "migration 0004 applied");
+        assert_eq!(
+            storage::schema_version(&conn).unwrap(),
+            storage::SCHEMA_VERSION,
+            "latest migration applied"
+        );
         let info = commands::open_workspace(&conn, tmp.path().to_str().unwrap()).unwrap();
         commands::scan_workspace(&conn, tmp.path().to_str().unwrap(), "", |_| {}).unwrap();
         id = file_node_id(&conn, &info.workspace_id);

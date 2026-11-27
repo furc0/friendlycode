@@ -775,6 +775,17 @@ async function mockInvoke(
         node_id: typeof q?.node_id === "string" ? q.node_id : "",
       });
     }
+    case "check_staleness":
+      // Fresh mock session: the demo graph was just "scanned" — clean.
+      return {
+        contract_version: CONTRACT_VERSION,
+        changed: 0,
+        removed: 0,
+        new_files: 0,
+        touched: 0,
+        indexed_total: MOCK_NODES.filter((n) => n.kind === "file").length,
+        duration_ms: 1,
+      };
     default:
       throw new Error(`mock mode: unknown command "${cmd}"`);
   }

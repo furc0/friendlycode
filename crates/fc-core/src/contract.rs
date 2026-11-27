@@ -497,6 +497,47 @@ impl Versioned for SetNodeNote {
     }
 }
 
+/// How out-of-date the index is compared with the files on disk
+/// (contract v4 addition, migration 0005). Cheap probe: mtime+size first,
+/// content hash only for files whose mtime moved. `changed + removed` > 0
+/// means the graph is stale and a re-index is recommended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StalenessReport {
+    pub contract_version: u32,
+    /// Indexed files whose on-disk mtime/size moved since the last scan.
+    pub changed: u32,
+    /// Indexed files that no longer exist on disk.
+    pub removed: u32,
+    /// Files on disk that the index does not know yet (new since last scan).
+    pub new_files: u32,
+    /// Files whose mtime moved but content hash matches (touch/checkout).
+    pub touched: u32,
+    /// Total files currently in the index (non-removed).
+    pub indexed_total: u32,
+    /// Milliseconds the probe took.
+    pub duration_ms: u64,
+}
+
+impl Default for StalenessReport {
+    fn default() -> Self {
+        Self {
+            contract_version: CONTRACT_VERSION,
+            changed: 0,
+            removed: 0,
+            new_files: 0,
+            touched: 0,
+            indexed_total: 0,
+            duration_ms: 0,
+        }
+    }
+}
+
+impl Versioned for StalenessReport {
+    fn version(&self) -> u32 {
+        self.contract_version
+    }
+}
+
 /// Progress/cancellation events emitted by long-running operations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

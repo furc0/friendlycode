@@ -26,7 +26,7 @@ use fc_core::contract::{
     AppSettings, ChildrenQuery, FileGraphQuery, FileGraphResult, IndexEvent, ListFilesQuery,
     Neighborhood, NeighborhoodQuery, NodeDetail, NodeDetailQuery, NodeDto, NodeNote, NodeNoteQuery,
     OpenWorkspace, SearchHit, SearchQuery, SetNodeNote, SourceSnippet, SourceSnippetQuery,
-    WorkspaceInfo,
+    StalenessReport, WorkspaceInfo,
 };
 use fc_core::{storage, CONTRACT_VERSION};
 
@@ -306,6 +306,16 @@ pub struct OverviewResult {
     pub nodes: Vec<NodeDto>,
     pub edges: Vec<fc_core::contract::EdgeDto>,
     pub truncated: bool,
+}
+
+/// Cheap staleness probe of the index vs on-disk files (mtime+size, hash
+/// only for moved mtimes). No arguments: uses the currently open workspace.
+#[tauri::command]
+fn check_staleness(state: State<'_, AppState>) -> Result<StalenessReport, String> {
+    let cur = require_current(&state)?;
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    commands::check_staleness(conn, &cur.root_path).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -643,6 +653,7 @@ pub fn run() {
             get_last_workspace,
             open_workspace,
             scan_workspace,
+            check_staleness,
             search_nodes,
             get_neighborhood,
             get_graph_overview,

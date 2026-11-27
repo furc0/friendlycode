@@ -13,6 +13,7 @@
 pub mod generic;
 pub mod python;
 pub mod rust;
+pub mod ts;
 
 use serde::{Deserialize, Serialize};
 
@@ -76,6 +77,12 @@ pub trait LanguageAdapter: Send + Sync {
     fn supports(&self, rel_path: &str) -> bool;
     /// Parse source text into candidate facts.
     fn parse(&self, source: &str) -> Result<ParsedFile, CoreError>;
+    /// Parse with path context. Default: plain `parse`. Adapters whose
+    /// grammar depends on the file extension (e.g. TS vs TSX) override this.
+    fn parse_path(&self, rel_path: &str, source: &str) -> Result<ParsedFile, CoreError> {
+        let _ = rel_path;
+        self.parse(source)
+    }
 }
 
 /// Registry mapping file paths to adapters, with a generic fallback.
@@ -87,7 +94,11 @@ pub struct Registry {
 impl Default for Registry {
     fn default() -> Self {
         Self {
-            adapters: vec![Box::new(rust::RustAdapter), Box::new(python::PythonAdapter)],
+            adapters: vec![
+                Box::new(rust::RustAdapter),
+                Box::new(python::PythonAdapter),
+                Box::new(ts::TsAdapter),
+            ],
             fallback: Box::new(generic::GenericAdapter),
         }
     }
@@ -137,6 +148,8 @@ mod tests {
         assert_eq!(reg.adapter_for("SRC/PLAYER.RS").language(), "rust");
         assert_eq!(reg.adapter_for("game/player.py").language(), "python");
         assert_eq!(reg.adapter_for("GAME/PLAYER.PY").language(), "python");
+        assert_eq!(reg.adapter_for("src/ui/App.tsx").language(), "typescript");
+        assert_eq!(reg.adapter_for("src/main.ts").language(), "typescript");
         // Unknown language: generic fallback, never panics.
         assert_eq!(reg.adapter_for("scripts/boss.gd").language(), "generic");
         assert_eq!(reg.adapter_for("Makefile").language(), "generic");

@@ -171,6 +171,7 @@ pub fn index_workspace(
             &rel,
             bytes.len() as u64,
             &source_hash,
+            sf.mtime_ms,
         )?;
 
         // Incremental skip: same content + same parser + file not restored.
@@ -182,6 +183,11 @@ pub fn index_workspace(
                 && old_parser == effective_parser
             {
                 report.skipped += 1;
+                // Content is identical but mtime may have moved (touch,
+                // checkout): record it so the staleness probe stays cheap.
+                if sf.mtime_ms > 0 {
+                    storage::set_file_mtime(conn, &fnode.id, sf.mtime_ms)?;
+                }
                 emit(IndexEvent::FileIndexed {
                     workspace_id: workspace_id.clone(),
                     path: rel.clone(),
@@ -241,7 +247,7 @@ pub fn index_workspace(
             }
         };
 
-        let parsed = match adapter.parse(&source) {
+        let parsed = match adapter.parse_path(&rel, &source) {
             Ok(p) => p,
             Err(e) => {
                 // Keep last-known-good graph; record failure (indexing.md §6).
@@ -730,5 +736,97 @@ pub fn parse_single(
     rel_path: &str,
     source: &str,
 ) -> Result<ParsedFile, CoreError> {
-    registry.adapter_for(rel_path).parse(source)
+    registry.adapter_for(rel_path).parse_path(rel_path, source)
+}
+
+/// How out-of-date the index is compared with the files on disk.
+/// Cheap probe: files whose recorded mtime+size still match disk are
+/// assumed unchanged (no hashing); only files whose mtime moved get a
+/// content-hash check. When a hash matches despite a moved mtime (touch,
+/// git checkout), the recorded mtime is refreshed so the next probe stays
+/// cheap. Never mutates graph facts — this is a read-mostly diagnostic.
+pub fn check_staleness(
+    conn: &Connection,
+    root: &WorkspaceRoot,
+    rules: &IgnoreRules,
+) -> Result<crate::contract::StalenessReport, CoreError> {
+    use std::collections::HashMap;
+    let t0 = Instant::now();
+
+    let disk = scan_files(root, rules);
+    let mut disk_by_rel: HashMap<String, &crate::workspace::ScannedFile> = HashMap::new();
+    for f in &disk {
+        disk_by_rel.insert(f.rel_path.to_lowercase(), f);
+    }
+
+    struct Row {
+        id: String,
+        rel_path: String,
+        content_hash: String,
+        mtime_ms: i64,
+        size_bytes: i64,
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, rel_path, COALESCE(content_hash,''), mtime_ms, size_bytes
+         FROM files WHERE workspace_id = ?1 AND lifecycle_state != 'removed'",
+    )?;
+    let rows: Vec<Row> = stmt
+        .query_map([root.workspace_id()], |r| {
+            Ok(Row {
+                id: r.get(0)?,
+                rel_path: r.get(1)?,
+                content_hash: r.get(2)?,
+                mtime_ms: r.get(3)?,
+                size_bytes: r.get(4)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+
+    let mut report = crate::contract::StalenessReport {
+        indexed_total: rows.len() as u32,
+        ..Default::default()
+    };
+
+    for row in &rows {
+        let key = row.rel_path.to_lowercase();
+        let Some(sf) = disk_by_rel.get(&key) else {
+            report.removed += 1;
+            continue;
+        };
+        // Fast path: mtime and size unchanged since the last scan.
+        if sf.mtime_ms != 0 && sf.mtime_ms == row.mtime_ms
+            && sf.size_bytes as i64 == row.size_bytes
+        {
+            continue;
+        }
+        // mtime/size moved: verify with a content hash (the honest check).
+        match root.resolve_checked(&sf.rel_path).and_then(|p| {
+            std::fs::read(&p).map_err(|_| CoreError::PermissionDenied { path: sf.rel_path.clone() })
+        }) {
+            Ok(bytes) => {
+                let hash = content_hash(&bytes);
+                if !row.content_hash.is_empty() && hash == row.content_hash {
+                    report.touched += 1;
+                    // Refresh the recorded mtime: next probe is fast again.
+                    if sf.mtime_ms > 0 {
+                        storage::set_file_mtime(conn, &row.id, sf.mtime_ms)?;
+                    }
+                } else {
+                    report.changed += 1;
+                }
+            }
+            Err(_) => report.changed += 1, // unreadable now: treat as changed
+        }
+    }
+
+    // New files: on disk but absent from the index.
+    let indexed_rels: std::collections::HashSet<&str> =
+        rows.iter().map(|r| r.rel_path.as_str()).collect();
+    report.new_files = disk
+        .iter()
+        .filter(|f| !indexed_rels.contains(f.rel_path.to_lowercase().as_str()))
+        .count() as u32;
+
+    report.duration_ms = t0.elapsed().as_millis() as u64;
+    Ok(report)
 }

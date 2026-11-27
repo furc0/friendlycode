@@ -66,6 +66,18 @@ pub fn scan_workspace(
     index_workspace(conn, &root, &rules, &registry, ast_enabled, emit)
 }
 
+/// How out-of-date the index is vs the files on disk (mtime+size probe,
+/// content hash only for moved mtimes). The UI shows a "re-index" hint
+/// when `changed + removed + new_files > 0`.
+pub fn check_staleness(
+    conn: &Connection,
+    path: &str,
+) -> Result<crate::contract::StalenessReport, CoreError> {
+    let root = WorkspaceRoot::open(path)?;
+    let rules = IgnoreRules::with_defaults("");
+    crate::index::check_staleness(conn, &root, &rules)
+}
+
 pub fn search(
     conn: &Connection,
     workspace_id: &str,

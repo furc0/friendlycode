@@ -19,9 +19,10 @@ const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_unresolved_refs.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_settings.sql");
 const MIGRATION_0004: &str = include_str!("../migrations/0004_notes.sql");
+const MIGRATION_0005: &str = include_str!("../migrations/0005_file_mtime.sql");
 
 /// Latest schema version shipped with this build.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// Open (or create) the index database and apply pending migrations.
 pub fn open_db(path: impl AsRef<Path>) -> Result<Connection, CoreError> {
@@ -74,6 +75,7 @@ pub fn migrate(conn: &Connection) -> Result<u32, CoreError> {
         (2, "unresolved_refs", MIGRATION_0002),
         (3, "settings", MIGRATION_0003),
         (4, "notes", MIGRATION_0004),
+        (5, "file_mtime", MIGRATION_0005),
     ];
     for (version, name, sql) in migrations {
         if *version <= current {
@@ -247,16 +249,29 @@ pub fn upsert_file(
     rel_path: &str,
     size_bytes: u64,
     content_hash: &str,
+    mtime_ms: i64,
 ) -> Result<(), CoreError> {
     conn.execute(
-        "INSERT INTO files (id, workspace_id, canonical_key, rel_path, size_bytes, content_hash)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO files (id, workspace_id, canonical_key, rel_path, size_bytes, content_hash, mtime_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(id) DO UPDATE SET
             size_bytes = excluded.size_bytes,
             content_hash = excluded.content_hash,
+            mtime_ms = excluded.mtime_ms,
             lifecycle_state = 'current',
             updated_at = datetime('now')",
-        params![id, workspace_id, canonical_key, rel_path, size_bytes as i64, content_hash],
+        params![id, workspace_id, canonical_key, rel_path, size_bytes as i64, content_hash, mtime_ms],
+    )?;
+    Ok(())
+}
+
+/// Refresh the recorded mtime of a file without touching its content hash
+/// (used when a hash-match skip proves the file is unchanged despite a
+/// moved mtime — the next staleness check then stays cheap).
+pub fn set_file_mtime(conn: &Connection, file_id: &str, mtime_ms: i64) -> Result<(), CoreError> {
+    conn.execute(
+        "UPDATE files SET mtime_ms = ?2 WHERE id = ?1",
+        params![file_id, mtime_ms],
     )?;
     Ok(())
 }
@@ -1499,7 +1514,7 @@ mod tests {
             &NewWorkspace { id: ws.into(), key: "/g".into(), root_path: "C:/g".into(), name: "g".into() },
         )
         .unwrap();
-        upsert_file(&conn, "f1", ws, "src/a.rs", "src/a.rs", 10, "h1").unwrap();
+        upsert_file(&conn, "f1", ws, "src/a.rs", "src/a.rs", 10, "h1", 0).unwrap();
         let mut n = node(ws, "Old", "old");
         n.file_id = Some("f1".into());
         upsert_node(&conn, &n).unwrap();
@@ -1521,7 +1536,7 @@ mod tests {
             &NewWorkspace { id: ws.into(), key: "/ov".into(), root_path: "C:/ov".into(), name: "ov".into() },
         )
         .unwrap();
-        upsert_file(&conn, "f1", ws, "src/ov.rs", "src/ov.rs", 10, "h1").unwrap();
+        upsert_file(&conn, "f1", ws, "src/ov.rs", "src/ov.rs", 10, "h1", 0).unwrap();
         // Empty workspace -> empty overview, no error.
         let (n, e, t) = graph_overview(&conn, ws, 60).unwrap();
         assert!(n.is_empty() && e.is_empty() && !t);

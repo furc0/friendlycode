@@ -73,7 +73,7 @@ for (const e of ['NodeKind', 'FactState', 'VerificationState', 'Origin', 'EdgeTy
 }
 
 // --- structs mirrored -------------------------------------------------------
-for (const s of ['SourceRange', 'EvidenceDto', 'NodeDto', 'EdgeDto', 'OpenWorkspace', 'SearchQuery', 'NeighborhoodQuery', 'ListFilesQuery', 'ChildrenQuery', 'NodeDetailQuery', 'SourceSnippetQuery', 'FileGraphQuery', 'FileEntry', 'NodeDetail', 'EditorTarget', 'SourceSnippet', 'WorkspaceInfo', 'SearchHit', 'Neighborhood', 'FileGraphResult', 'IndexEvent', 'AppSettings', 'NodeNote', 'NodeNoteQuery', 'SetNodeNote']) {
+for (const s of ['SourceRange', 'EvidenceDto', 'NodeDto', 'EdgeDto', 'OpenWorkspace', 'SearchQuery', 'NeighborhoodQuery', 'ListFilesQuery', 'ChildrenQuery', 'NodeDetailQuery', 'SourceSnippetQuery', 'FileGraphQuery', 'FileEntry', 'NodeDetail', 'EditorTarget', 'SourceSnippet', 'WorkspaceInfo', 'SearchHit', 'Neighborhood', 'FileGraphResult', 'IndexEvent', 'AppSettings', 'NodeNote', 'NodeNoteQuery', 'SetNodeNote', 'StalenessReport']) {
   ok(rs.includes(`pub struct ${s}`) || rs.includes(`pub enum ${s}`), `rust ${s} missing`);
   ok(ts.includes(s), `ts mirror of ${s} missing`);
 }
@@ -110,7 +110,7 @@ for (const comp of ['LeftPanel', 'CenterMap', 'RightPanel', 'BottomPanel']) {
 
 // --- tauri mock commands ----------------------------------------------------
 const bridge = read('src/lib/tauri.ts');
-for (const cmd of ['open_workspace', 'scan_workspace', 'search_nodes', 'get_neighborhood', 'list_files', 'list_children', 'get_node_detail', 'get_file_graph', 'get_source_snippet', 'get_note', 'set_note', 'delete_note', 'get_settings', 'set_settings']) {
+for (const cmd of ['open_workspace', 'scan_workspace', 'search_nodes', 'get_neighborhood', 'list_files', 'list_children', 'get_node_detail', 'get_file_graph', 'get_source_snippet', 'get_note', 'set_note', 'delete_note', 'get_settings', 'set_settings', 'check_staleness']) {
   ok(bridge.includes(cmd), `mock bridge missing command '${cmd}'`);
 }
 

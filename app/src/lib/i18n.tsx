@@ -188,6 +188,11 @@ const EN = {
   "idx.finished": "index finished — {ok} ok, {failed} failed in {ms} ms",
   "idx.cancelled": "index cancelled (run {id})",
 
+  // staleness banner (migration 0005)
+  "stale.msg": "Index may be outdated: {changed} changed, {removed} removed, {added} new since last scan.",
+  "stale.reindex": "Re-index now",
+  "stale.dismiss": "Dismiss",
+
   // help overlay
   "help.title": "Quick start",
   "help.close": "Close",
@@ -361,6 +366,10 @@ const RU: Record<TKey, string> = {
   "idx.fileFailed": "ОШИБКА {path}: {msg}",
   "idx.finished": "индексация завершена — {ok} успешно, {failed} ошибок за {ms} мс",
   "idx.cancelled": "индексация отменена (прогон {id})",
+
+  "stale.msg": "Индекс мог устареть: с прошлого скана изменено {changed}, удалено {removed}, добавлено {added}.",
+  "stale.reindex": "Переиндексировать",
+  "stale.dismiss": "Скрыть",
 
   "help.title": "Быстрое начало",
   "help.close": "Закрыть",

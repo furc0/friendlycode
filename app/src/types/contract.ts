@@ -223,6 +223,31 @@ export interface AppSettings extends Versioned {
 }
 
 // ---------------------------------------------------------------------------
+// Staleness probe (contract v4 addition, migration 0005)
+// ---------------------------------------------------------------------------
+
+/**
+ * How out-of-date the index is compared with the files on disk. Cheap
+ * probe: mtime+size first, content hash only for files whose mtime moved.
+ * `changed + removed + new_files > 0` means the graph is stale and a
+ * re-index is recommended.
+ */
+export interface StalenessReport extends Versioned {
+  /** Indexed files whose on-disk mtime/size moved since the last scan. */
+  changed: number;
+  /** Indexed files that no longer exist on disk. */
+  removed: number;
+  /** Files on disk that the index does not know yet. */
+  new_files: number;
+  /** mtime moved but content hash matches (touch/checkout). */
+  touched: number;
+  /** Total files currently in the index (non-removed). */
+  indexed_total: number;
+  /** Milliseconds the probe took. */
+  duration_ms: number;
+}
+
+// ---------------------------------------------------------------------------
 // Responses & events (core -> UI)
 // ---------------------------------------------------------------------------
 

@@ -7,6 +7,7 @@ import {
   type Neighborhood,
   type NodeDto,
   type OpenWorkspace,
+  type StalenessReport,
   type WorkspaceInfo,
 } from "./types/contract";
 
@@ -75,6 +76,9 @@ export default function App() {
   const [neighborhoodBusy, setNeighborhoodBusy] = useState(false);
   const [neighborhoodError, setNeighborhoodError] = useState<string | null>(null);
   const [events, setEvents] = useState<TimedEvent[]>([]);
+  // Staleness probe (migration 0005): non-null with drift > 0 shows the
+  // "index is outdated" banner with a one-click re-index action.
+  const [staleness, setStaleness] = useState<StalenessReport | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   // Files related to the selected symbol (its file + incoming/outgoing
@@ -94,6 +98,17 @@ export default function App() {
 
   const pushEvent = useCallback((event: IndexEvent) => {
     setEvents((prev) => [...prev, { event, at: Date.now() }]);
+  }, []);
+
+  /** Probe index-vs-disk drift (real shell only); silently clears on error. */
+  const probeStaleness = useCallback(async () => {
+    if (!isTauri()) return;
+    try {
+      const r = await invoke<StalenessReport>("check_staleness");
+      setStaleness(r);
+    } catch {
+      setStaleness(null); // older shell without the command — no banner
+    }
   }, []);
 
   // Replay an indexing timeline into the bottom panel (mock mode only —
@@ -333,6 +348,8 @@ export default function App() {
           // an empty canvas after a scan looked like a broken app.
           await loadOverview();
         }
+        // A fresh scan reconciled the disk: the index is current again.
+        setStaleness(null);
       } catch (err) {
         setScanError(err instanceof Error ? err.message : String(err));
       } finally {
@@ -405,6 +422,19 @@ export default function App() {
     if (isTauri()) void listenIndexEvent((ev) => pushEvent(ev as IndexEvent));
   }, [pushEvent]);
 
+  // Staleness probe: once after boot/scan, then every 60 s while the app
+  // is open (cheap mtime+size check; hash only for files whose mtime moved).
+  const workspaceRoot = workspace?.root ?? null;
+  useEffect(() => {
+    if (!workspaceRoot) {
+      setStaleness(null);
+      return;
+    }
+    void probeStaleness();
+    const id = window.setInterval(() => void probeStaleness(), 60_000);
+    return () => window.clearInterval(id);
+  }, [workspaceRoot, probeStaleness]);
+
   // Load persisted settings (contract v3). Older backends without the
   // command keep the UI working via the defaults fallback.
   useEffect(() => {
@@ -440,7 +470,10 @@ export default function App() {
     const listen = window.__TAURI__?.event?.listen;
     if (!listen) return;
     void listen("index://updated", () => {
-      if (!cancelled) void reloadRef.current();
+      if (cancelled) return;
+      // The watcher just re-indexed: the graph is current again.
+      setStaleness(null);
+      void reloadRef.current();
     })
       .then((u) => {
         if (typeof u === "function") unlisten = u as () => void;
@@ -794,6 +827,31 @@ export default function App() {
       </div>
       {scanError && (
         <div className="error app-error">{t("err.workspace", { msg: scanError })}</div>
+      )}
+      {staleness && staleness.changed + staleness.removed + staleness.new_files > 0 && !scanning && (
+        <div className="stale-banner" role="status" data-testid="stale-banner">
+          <span>
+            {t("stale.msg", {
+              changed: staleness.changed,
+              removed: staleness.removed,
+              added: staleness.new_files,
+            })}
+          </span>
+          <button
+            className="btn"
+            onClick={() => workspace && void openAndScan(workspace.root)}
+            data-testid="stale-reindex"
+          >
+            {t("stale.reindex")}
+          </button>
+          <button
+            className="btn"
+            onClick={() => setStaleness(null)}
+            aria-label={t("stale.dismiss")}
+          >
+            ✕
+          </button>
+        </div>
       )}
       {neighborhoodError && (
         <div className="error app-error">{t("err.neighborhood", { msg: neighborhoodError })}</div>
