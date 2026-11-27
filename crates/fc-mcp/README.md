@@ -83,9 +83,19 @@ friendlycode-mcp.exe [--db <путь>] [--workspace <путь>]
 | Инструмент | Что делает |
 |---|---|
 | `fc_agent_hello` | Heartbeat: агент заявляет о себе (`agent`, `role?`, `status?` = idle/editing/asking) и становится виден на карте (онлайн ~2 минуты, обновляй) |
-| `fc_agent_claim` | Заявить файл **перед правкой** (`agent`, `path` — workspace-relative, `note?`, `ttl_secs?` до 3600, по умолчанию 900). Возвращает `{granted, claim, conflict}`; при `granted:false` в `conflict` — имя владельца, заметка и срок: **спроси владельца в `fc_talk_create`, не правь файл молча**. Заявка также продлевает присутствие (status=editing) |
+| `fc_agent_claim` | Заявить файл **перед правкой** (`agent`, `path` — workspace-relative, `note?`, `ttl_secs?` до 3600, по умолчанию 900). Возвращает `{granted, claim, conflict, blocked_by, reason}`; при `granted:false` в `conflict` — имя владельца, заметка и срок: **спроси владельца в `fc_talk_create`, не правь файл молча**; `blocked_by`/`reason` — блокировка вердиктом запроса (см. v7 ниже), `reason` **обязателен к исполнению**, включая LIMITS при `allow_with_limits`. Заявка также продлевает присутствие (status=editing) |
 | `fc_agent_release` | Снять заявку после окончания правки (`agent`, `path`) |
 | `fc_presence_list` | Кто онлайн и кто какой файл редактирует (для UI и агентов) |
+
+### Запросы-согласования (контракт v7: «спроси, прежде чем трогать»)
+
+| Инструмент | Что делает |
+|---|---|
+| `fc_agent_ask` | Спросить разрешение работать с файлом/задачей (`agent`, `to_agent?`, `subject`, `path?`, `note?`). Создаёт тред в Agent Talk (виден человеку). **Пока запрос PENDING или вердикт deny/wait — `fc_agent_claim` на этот path блокируется сервером** |
+| `fc_agent_answer` | Ответить на pending-запрос ОБЯЗАТЕЛЬНЫМ вердиктом (`request_id`, `by_agent`, `verdict`): `allow` — можно; `deny` — запрет навсегда; `allow_with_limits` (+`limits`) — можно только в рамках ограничений; `wait_until` (+`wait_until` ISO "YYYY-MM-DD HH:MM:SS", UTC) — блокировка до момента; `wait_until_done` (+`wait_task`) — до `fc_request_fulfill` |
+| `fc_request_fulfill` | Отвечавший агент завершает `wait_until_done` — запрос разблокирует claim спрашивающего (только отвечавший) |
+| `fc_request_withdraw` | Отозвать свой запрос (только автор) |
+| `fc_requests_list` | Живые запросы pending/answered (`agent?` — фильтр по участнику, `include_closed?` — добавить fulfilled/withdrawn), `{requests: [...]}` |
 
 ## Протокол коллаборации (presence)
 
@@ -98,6 +108,17 @@ friendlycode-mcp.exe [--db <путь>] [--workspace <путь>]
                     НЕ править файл молча
 4. ...правка...
 5. fc_agent_release {agent: "Alice", path: "src/app.rs"}
+```
+
+При конфликте/неуверенности — согласование через запросы (v7):
+
+```text
+3a. fc_agent_ask {agent: "Bob", to_agent: "Alice", subject: "edit player", path: "src/player.gd"}
+    -> тред в Agent Talk; пока PENDING / deny / wait — claim Bob на path ЗАБЛОКИРОВАН
+3b. Alice: fc_requests_list {agent: "Alice"} -> fc_agent_answer {request_id, by_agent: "Alice", verdict: "allow"}
+    (или deny / allow_with_limits+limits / wait_until+wait_until / wait_until_done+wait_task)
+3c. verdict обязателен к исполнению: blocked_by/reason в ответе fc_agent_claim — соблюдать,
+    включая LIMITS; wait_until_done закрывается fc_request_fulfill, запрос — fc_request_withdraw
 ```
 
 Заявки истекают (TTL по умолчанию 15 минут) — зависший агент не блокирует

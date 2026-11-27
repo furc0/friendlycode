@@ -1409,15 +1409,190 @@ body {
   white-space: nowrap;
 }
 
-.presence-release {
+/* "Спросить" next to an online agent / one of its claims (contract v7). */
+.presence-ask {
   flex: 0 0 auto;
   font-size: 10px;
   padding: 1px 7px;
+  color: var(--accent);
+  border-color: #58a6ff55;
+}
+
+.presence-ask:hover {
+  border-color: var(--accent);
+}
+
+/* ⏳ marker: this agent has a request waiting for an answer. */
+.presence-waiting {
+  margin-left: 4px;
+  font-size: 11px;
+}
+
+/* ---------------------------------------------------------------------------
+   Agent requests (contract v7)
+   --------------------------------------------------------------------------- */
+
+.requests-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.requests-ask {
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  padding: 8px;
+  gap: 6px;
+}
+
+.requests-ask-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.requests-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.request-item {
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+  background: var(--bg-panel, #161b22);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.request-item.state-pending {
+  border-color: #d2992266;
+}
+
+.request-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.request-fromto {
+  color: var(--text);
+}
+
+.request-state {
+  font-size: 10px;
+  padding: 1px 7px;
+  border-radius: 10px;
+  border: 1px solid var(--panel-border);
+  color: var(--text-dim);
+}
+
+.request-state.st-pending {
+  color: #d29922;
+  border-color: #d2992266;
+}
+
+.request-state.st-answered {
+  color: var(--accent);
+  border-color: #58a6ff55;
+}
+
+.request-state.st-fulfilled {
+  color: #3fb950;
+  border-color: #3fb95055;
+}
+
+.request-subject {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.request-path {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.request-verdict {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.request-vd {
+  font-size: 10px;
+  padding: 1px 7px;
+  border-radius: 10px;
+  border: 1px solid var(--panel-border);
+}
+
+.request-vd.vd-allow,
+.request-vd.vd-allow_with_limits {
+  color: #3fb950;
+  border-color: #3fb95055;
+}
+
+.request-vd.vd-deny {
   color: #e57373;
   border-color: #e5737355;
 }
 
-.presence-release:hover {
-  border-color: #e57373;
+.request-vd.vd-wait_until,
+.request-vd.vd-wait_until_done {
+  color: #d29922;
+  border-color: #d2992266;
+}
+
+.request-limits {
+  font-style: normal;
+  color: var(--text-dim);
+}
+
+.request-answered {
+  margin-left: auto;
+  color: var(--text-dim);
+}
+
+.request-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.request-waitpick {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.request-waitinput {
+  width: auto;
+  padding: 2px 6px;
+  font-size: 11px;
+  color-scheme: dark;
+}
+
+/* Link from a request to its mirrored Agent Talk thread. */
+.request-thread {
+  align-self: flex-start;
+  font-size: 10px;
+  padding: 1px 7px;
+  color: var(--accent);
+  border-color: #58a6ff55;
+}
+
+.request-thread:hover {
+  border-color: var(--accent);
 }
 

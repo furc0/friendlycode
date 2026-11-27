@@ -1,11 +1,11 @@
-// Hand-maintained mirror of crates/fc-core/src/contract.rs — keep in sync. CONTRACT_VERSION = 6
+// Hand-maintained mirror of crates/fc-core/src/contract.rs — keep in sync. CONTRACT_VERSION = 7
 //
 // Rules (docs/architecture/data-model.md):
 // - Every DTO is `snake_case` on the wire and carries `contract_version`.
 // - Identity is a UUID string derived from a canonical key, never a path+line.
 // - Facts (source-derived) and assertions (semantic) keep separate status enums.
 
-export const CONTRACT_VERSION = 6;
+export const CONTRACT_VERSION = 7;
 
 /** Marker for DTOs that must embed the contract version. */
 export interface Versioned {
@@ -437,6 +437,93 @@ export interface ClaimOutcome {
   granted: boolean;
   claim: AgentClaim;
   conflict: AgentClaim | null;
+  /** When not granted because of a verdict: the binding request. */
+  blocked_by?: AgentRequest | null;
+  /** Human/agent-readable explanation (conflict holder, verdict, limits). */
+  reason?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Agent requests (contract v7, migration 0008): ask before you touch
+// ---------------------------------------------------------------------------
+
+/** Lifecycle of a negotiation request. */
+export type RequestState = "pending" | "answered" | "fulfilled" | "withdrawn";
+
+/** Binding verdicts the answerer can give. `deny` and both waits BLOCK the
+ *  asker's claim until they lapse (time, fulfill) or the request reopens. */
+export type RequestVerdict =
+  | "allow"
+  | "deny"
+  | "allow_with_limits"
+  | "wait_until"
+  | "wait_until_done";
+
+/**
+ * A negotiation request: "may I work on <path>/<task>?" answered by the
+ * owner (or any agent/human when `to_agent` is null).
+ */
+export interface AgentRequest {
+  id: string;
+  from_agent: string;
+  to_agent: string | null;
+  subject: string;
+  /** Normalized workspace-relative path, when the request targets a file. */
+  path: string | null;
+  /** "pending" | "answered" | "fulfilled" | "withdrawn". */
+  state: string;
+  /** One of RequestVerdicts once answered; null while pending. */
+  verdict: string | null;
+  /** Restrictions for `allow_with_limits` (binding text). */
+  limits: string | null;
+  /** Gate time for `wait_until` (UTC, SQLite datetime format). */
+  wait_until: string | null;
+  /** Task description for `wait_until_done`. */
+  wait_task: string | null;
+  answered_by: string | null;
+  answered_at: string | null;
+  /** Agent Talk thread mirroring the negotiation for the human. */
+  thread_id: string | null;
+  created_at: string;
+}
+
+/** Ask permission to work on a file/task (agent_ask). */
+export interface AgentAsk extends Versioned {
+  workspace_id: string;
+  from_agent: string;
+  to_agent?: string | null;
+  subject: string;
+  path?: string | null;
+  note?: string | null;
+}
+
+/** Answer a pending request with a binding verdict (agent_answer). */
+export interface AgentAnswer extends Versioned {
+  request_id: string;
+  by_agent: string;
+  verdict: string;
+  limits?: string | null;
+  wait_until?: string | null;
+  wait_task?: string | null;
+}
+
+/** Fulfill a wait_until_done request (request_fulfill). */
+export interface RequestFulfill extends Versioned {
+  request_id: string;
+  by_agent: string;
+}
+
+/** Withdraw one's own request (request_withdraw). */
+export interface RequestWithdraw extends Versioned {
+  request_id: string;
+  by_agent: string;
+}
+
+/** Live requests (pending/answered), optionally filtered by agent. */
+export interface RequestListQuery extends Versioned {
+  workspace_id: string;
+  agent?: string | null;
+  include_closed?: boolean;
 }
 
 /** Snapshot of everyone online and what they are editing. */

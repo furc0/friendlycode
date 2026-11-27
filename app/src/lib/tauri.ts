@@ -8,6 +8,7 @@ import {
   type AgentClaim,
   type AgentMessage,
   type AgentPresence,
+  type AgentRequest,
   type AgentThread,
   type AgentThreadDetail,
   type AgentThreadQuery,
@@ -934,6 +935,124 @@ function mockAgentRelease(agent: string, path: string): boolean {
   return removed;
 }
 
+// ---------------------------------------------------------------------------
+// Agent requests (contract v7): in-memory negotiations for mock mode
+// ---------------------------------------------------------------------------
+
+const mockRequests: AgentRequest[] = [
+  {
+    id: "req-mock-1",
+    from_agent: "IndexerBot",
+    to_agent: "Human",
+    subject: "Можно переписать колбэки в src/player.rs?",
+    path: "src/player.rs",
+    state: "pending",
+    verdict: null,
+    limits: null,
+    wait_until: null,
+    wait_task: null,
+    answered_by: null,
+    answered_at: null,
+    thread_id: null,
+    created_at: mockNow(),
+  },
+  {
+    id: "req-mock-2",
+    from_agent: "TestRunner",
+    to_agent: "IndexerBot",
+    subject: "Пересобрать тесты на src/health.rs",
+    path: "src/health.rs",
+    state: "answered",
+    verdict: "allow_with_limits",
+    limits: "не менять публичный API HealthComponent",
+    wait_until: null,
+    wait_task: null,
+    answered_by: "IndexerBot",
+    answered_at: mockNow(),
+    thread_id: null,
+    created_at: mockNow(),
+  },
+];
+
+function mockRequestList(includeClosed: boolean): AgentRequest[] {
+  return mockRequests
+    .filter((r) => includeClosed || r.state === "pending" || r.state === "answered")
+    .map((r) => ({ ...r }))
+    .sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+}
+
+function mockAgentAsk(q: {
+  from: string;
+  to: string | null;
+  subject: string;
+  path: string | null;
+  note: string | null;
+}): AgentRequest {
+  const subject = q.subject.trim();
+  if (!q.from.trim() || !subject) throw new Error("mock: from/subject required");
+  const req: AgentRequest = {
+    id: mockNextId("req"),
+    from_agent: q.from.trim(),
+    to_agent: q.to?.trim() ? q.to.trim() : null,
+    subject,
+    path: q.path?.trim() ? q.path.trim().toLowerCase() : null,
+    state: "pending",
+    verdict: null,
+    limits: null,
+    wait_until: null,
+    wait_task: null,
+    answered_by: null,
+    answered_at: null,
+    thread_id: null,
+    created_at: mockNow(),
+  };
+  mockRequests.unshift(req);
+  return { ...req };
+}
+
+function mockAgentAnswer(q: {
+  requestId: string;
+  by: string;
+  verdict: string;
+  limits: string | null;
+  waitUntil: string | null;
+  waitTask: string | null;
+}): AgentRequest {
+  const r = mockRequests.find((x) => x.id === q.requestId);
+  if (!r) throw new Error(`mock: no request "${q.requestId}"`);
+  if (r.state !== "pending") throw new Error("mock: request is not pending");
+  const verdicts = ["allow", "deny", "allow_with_limits", "wait_until", "wait_until_done"];
+  if (!verdicts.includes(q.verdict)) throw new Error(`mock: bad verdict "${q.verdict}"`);
+  if (!q.by.trim()) throw new Error("mock: by_agent required");
+  r.state = "answered";
+  r.verdict = q.verdict;
+  r.limits = q.limits;
+  r.wait_until = q.waitUntil;
+  r.wait_task = q.waitTask;
+  r.answered_by = q.by.trim();
+  r.answered_at = mockNow();
+  return { ...r };
+}
+
+function mockRequestFulfill(requestId: string, _by: string): AgentRequest {
+  const r = mockRequests.find((x) => x.id === requestId);
+  if (!r) throw new Error(`mock: no request "${requestId}"`);
+  if (r.state !== "answered" || r.verdict !== "wait_until_done")
+    throw new Error("mock: only wait_until_done requests can be fulfilled");
+  r.state = "fulfilled";
+  return { ...r };
+}
+
+function mockRequestWithdraw(requestId: string, by: string): AgentRequest {
+  const r = mockRequests.find((x) => x.id === requestId);
+  if (!r) throw new Error(`mock: no request "${requestId}"`);
+  if (r.state !== "pending") throw new Error("mock: only pending requests can be withdrawn");
+  r.state = "withdrawn";
+  r.answered_by = by.trim() || null;
+  r.answered_at = mockNow();
+  return { ...r };
+}
+
 async function mockInvoke(
   cmd: string,
   args?: Record<string, unknown>,
@@ -1114,6 +1233,45 @@ async function mockInvoke(
       return mockAgentRelease(
         typeof q?.agent === "string" ? q.agent : "",
         typeof q?.path === "string" ? q.path : "",
+      );
+    }
+    case "request_list": {
+      const q = (args?.query ?? args) as unknown as Record<string, unknown>;
+      return mockRequestList(q?.include_closed === true);
+    }
+    case "agent_ask": {
+      const q = (args?.query ?? args) as unknown as Record<string, unknown>;
+      return mockAgentAsk({
+        from: typeof q?.from_agent === "string" ? q.from_agent : "",
+        to: typeof q?.to_agent === "string" ? q.to_agent : null,
+        subject: typeof q?.subject === "string" ? q.subject : "",
+        path: typeof q?.path === "string" ? q.path : null,
+        note: typeof q?.note === "string" ? q.note : null,
+      });
+    }
+    case "agent_answer": {
+      const q = (args?.query ?? args) as unknown as Record<string, unknown>;
+      return mockAgentAnswer({
+        requestId: typeof q?.request_id === "string" ? q.request_id : "",
+        by: typeof q?.by_agent === "string" ? q.by_agent : "",
+        verdict: typeof q?.verdict === "string" ? q.verdict : "",
+        limits: typeof q?.limits === "string" ? q.limits : null,
+        waitUntil: typeof q?.wait_until === "string" ? q.wait_until : null,
+        waitTask: typeof q?.wait_task === "string" ? q.wait_task : null,
+      });
+    }
+    case "request_fulfill": {
+      const q = (args?.query ?? args) as unknown as Record<string, unknown>;
+      return mockRequestFulfill(
+        typeof q?.request_id === "string" ? q.request_id : "",
+        typeof q?.by_agent === "string" ? q.by_agent : "",
+      );
+    }
+    case "request_withdraw": {
+      const q = (args?.query ?? args) as unknown as Record<string, unknown>;
+      return mockRequestWithdraw(
+        typeof q?.request_id === "string" ? q.request_id : "",
+        typeof q?.by_agent === "string" ? q.by_agent : "",
       );
     }
     default:

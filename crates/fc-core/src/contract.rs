@@ -721,7 +721,8 @@ pub struct AgentClaim {
     pub active: bool,
 }
 
-/// Result of `claim_file`: granted, or a conflict naming the current holder.
+/// Result of `claim_file`: granted, or a conflict naming the current holder,
+/// or a block imposed by another agent's verdict on a pending request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimOutcome {
     pub granted: bool,
@@ -729,6 +730,84 @@ pub struct ClaimOutcome {
     pub claim: AgentClaim,
     /// When not granted: the active claim of another agent for this path.
     pub conflict: Option<AgentClaim>,
+    /// When not granted because of a verdict: the binding request.
+    #[serde(default)]
+    pub blocked_by: Option<AgentRequest>,
+    /// Human/agent-readable explanation (conflict holder, verdict, limits).
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Agent requests (contract v7, migration 0008): ask before you touch
+// ---------------------------------------------------------------------------
+
+/// Binding verdicts the answerer can give. `deny` and both waits BLOCK the
+/// asker's claim until they lapse (time, fulfill) or the request is reopened.
+pub const REQUEST_VERDICTS: [&str; 5] =
+    ["allow", "deny", "allow_with_limits", "wait_until", "wait_until_done"];
+
+/// A negotiation request: "may I work on <path>/<task>?" answered by the
+/// owner (or any agent/human when `to_agent` is None).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRequest {
+    pub id: String,
+    pub from_agent: String,
+    pub to_agent: Option<String>,
+    pub subject: String,
+    /// Normalized workspace-relative path, when the request targets a file.
+    pub path: Option<String>,
+    /// `pending` | `answered` | `fulfilled` | `withdrawn`.
+    pub state: String,
+    /// One of REQUEST_VERDICTS while answered; None while pending.
+    pub verdict: Option<String>,
+    /// Restrictions for `allow_with_limits` (binding text).
+    pub limits: Option<String>,
+    /// Gate time for `wait_until` (UTC, SQLite datetime format).
+    pub wait_until: Option<String>,
+    /// Task description for `wait_until_done`.
+    pub wait_task: Option<String>,
+    pub answered_by: Option<String>,
+    pub answered_at: Option<String>,
+    /// Agent Talk thread mirroring the negotiation for the human.
+    pub thread_id: Option<String>,
+    pub created_at: String,
+}
+
+impl AgentRequest {
+    /// True while the verdict forbids the asker from claiming the path.
+    /// `allow`/`allow_with_limits` never block; `deny` blocks forever;
+    /// `wait_until` blocks until the gate passes; `wait_until_done` blocks
+    /// until the answerer fulfills. A pending request blocks too (the owner
+    /// has not said yes yet).
+    pub fn blocks(&self, now_sql: &str) -> bool {
+        match self.state.as_str() {
+            "pending" => true,
+            "answered" => match self.verdict.as_deref() {
+                Some("deny") => true,
+                Some("wait_until") => {
+                    self.wait_until.as_deref().map(|t| t > now_sql).unwrap_or(true)
+                }
+                Some("wait_until_done") => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// List snapshot of requests for the UI / agents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestList {
+    pub contract_version: u32,
+    pub workspace_id: String,
+    pub requests: Vec<AgentRequest>,
+}
+
+impl Versioned for RequestList {
+    fn version(&self) -> u32 {
+        self.contract_version
+    }
 }
 
 /// Snapshot of everyone online and what they are editing.

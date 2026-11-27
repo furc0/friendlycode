@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   CONTRACT_VERSION,
   type AgentMessage,
+  type AgentRequest,
   type AgentThread,
   type AgentThreadDetail,
 } from "../types/contract";
@@ -11,9 +12,13 @@ import {
   activeClaims,
   agentColor,
   agentInitials,
-  releaseClaim,
+  answerRequest,
+  askAgent,
+  fulfillRequest,
   seenSeconds,
+  withdrawRequest,
   type PresenceState,
+  type RequestsState,
 } from "../lib/presence";
 
 interface Props {
@@ -28,12 +33,14 @@ interface Props {
   anchorNodeName: string | null;
   /** Live agent presence (contract v6) polled by App for the whole app. */
   presence: PresenceState;
+  /** Live negotiation requests (contract v7) polled by App for the whole app. */
+  requests: RequestsState;
   /** Which dialog tab is shown (App switches it from the header badge). */
   tab: TalkTab;
   onTab: (tab: TalkTab) => void;
 }
 
-export type TalkTab = "threads" | "online";
+export type TalkTab = "threads" | "online" | "requests";
 
 /** Display name of the local human user (persisted across sessions). */
 const AUTHOR_KEY = "fc.talk.author";
@@ -41,6 +48,13 @@ const AUTHOR_KEY = "fc.talk.author";
 function shortTime(iso: string): string {
   // SQLite "YYYY-MM-DD HH:MM:SS" or ISO — show the date+time compactly.
   return iso.replace("T", " ").slice(5, 16);
+}
+
+/** datetime-local value (local time) -> SQLite UTC datetime for the core. */
+function localToSqlUtc(v: string): string {
+  const t = Date.parse(v);
+  if (Number.isNaN(t)) return v;
+  return new Date(t).toISOString().replace("T", " ").slice(0, 19);
 }
 
 export function AgentTalk({
@@ -51,6 +65,7 @@ export function AgentTalk({
   anchorNodeId,
   anchorNodeName,
   presence,
+  requests,
   tab,
   onTab,
 }: Props) {
@@ -67,6 +82,16 @@ export function AgentTalk({
   const [author, setAuthor] = useState(
     () => (typeof window !== "undefined" && localStorage.getItem(AUTHOR_KEY)) || "Human",
   );
+  // "Спросить" dialog (contract v7): target agent + optional claim path.
+  const [askTarget, setAskTarget] = useState<{ agent: string; path: string | null } | null>(
+    null,
+  );
+  const [askSubject, setAskSubject] = useState("");
+  const [askNote, setAskNote] = useState("");
+  const [askPath, setAskPath] = useState("");
+  // Inline wait_until picker: request id -> datetime-local value.
+  const [waitFor, setWaitFor] = useState<string | null>(null);
+  const [waitVal, setWaitVal] = useState("");
 
   const refresh = useCallback(async () => {
     if (!workspaceId) return;
@@ -210,25 +235,141 @@ export function AgentTalk({
   );
   void totalUnread; // badge lives in App header; kept for future use
 
-  /** Force-refresh presence when the online tab opens. */
+  /** Force-refresh presence/requests when their tabs open. */
   useEffect(() => {
     if (open && tab === "online") void presence.refresh();
-    // Refresh only on tab/dialog changes, not on every presence tick.
+    if (open && tab === "requests") void requests.refresh();
+    // Refresh only on tab/dialog changes, not on every poll tick.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, tab]);
 
-  const release = useCallback(
-    async (agent: string, path: string) => {
-      if (!workspaceId) return;
+  // --- Agent requests (contract v7) ---------------------------------------
+
+  const openAsk = useCallback(
+    (agent: string, path: string | null) => {
+      setError(null);
+      setAskTarget({ agent, path });
+      setAskSubject(path ? t("requests.subjectAuto", { path }) : "");
+      setAskNote("");
+      setAskPath(path ?? "");
+      // The compact dialog lives in the Requests tab — jump there.
+      onTab("requests");
+    },
+    [onTab, t],
+  );
+
+  const sendAsk = useCallback(async () => {
+    if (!workspaceId || !askTarget || !askSubject.trim() || !author.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await askAgent({
+        workspaceId,
+        from: author.trim(),
+        to: askTarget.agent,
+        subject: askSubject.trim(),
+        path: askPath.trim() || null,
+        note: askNote.trim() || null,
+      });
+      setAskTarget(null);
+      await requests.refresh();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }, [workspaceId, askTarget, askSubject, askNote, askPath, author, requests]);
+
+  const answer = useCallback(
+    async (req: AgentRequest, verdict: string, extra?: { limits?: string; waitUntil?: string; waitTask?: string }) => {
+      if (!author.trim()) return;
       setError(null);
       try {
-        await releaseClaim(workspaceId, agent, path);
-        await presence.refresh();
+        await answerRequest({
+          requestId: req.id,
+          by: author.trim(),
+          verdict,
+          limits: extra?.limits ?? null,
+          waitUntil: extra?.waitUntil ?? null,
+          waitTask: extra?.waitTask ?? null,
+        });
+        setWaitFor(null);
+        await requests.refresh();
       } catch (e) {
         setError(String(e));
       }
     },
-    [workspaceId, presence],
+    [author, requests],
+  );
+
+  const answerWithLimits = useCallback(
+    (req: AgentRequest) => {
+      const limits = window.prompt(t("requests.limitsPrompt"), req.limits ?? "");
+      if (limits === null) return;
+      void answer(req, "allow_with_limits", { limits: limits.trim() });
+    },
+    [t, answer],
+  );
+
+  const answerWaitDone = useCallback(
+    (req: AgentRequest) => {
+      const task = window.prompt(t("requests.waitDonePrompt"), "");
+      if (task === null || !task.trim()) return;
+      void answer(req, "wait_until_done", { waitTask: task.trim() });
+    },
+    [t, answer],
+  );
+
+  const fulfill = useCallback(
+    async (req: AgentRequest) => {
+      if (!author.trim()) return;
+      setError(null);
+      try {
+        await fulfillRequest(req.id, author.trim());
+        await requests.refresh();
+      } catch (e) {
+        setError(String(e));
+      }
+    },
+    [author, requests],
+  );
+
+  const withdraw = useCallback(
+    async (req: AgentRequest) => {
+      if (!author.trim()) return;
+      setError(null);
+      try {
+        await withdrawRequest(req.id, author.trim());
+        await requests.refresh();
+      } catch (e) {
+        setError(String(e));
+      }
+    },
+    [author, requests],
+  );
+
+  /** True when the name belongs to the local human user. */
+  const isMe = useCallback(
+    (name: string | null): boolean =>
+      !!name && name.trim().toLowerCase() === author.trim().toLowerCase(),
+    [author],
+  );
+
+  /** Pending first, then answered; newest first inside each group. */
+  const orderedRequests = useMemo(() => {
+    const rank = (r: AgentRequest) => (r.state === "pending" ? 0 : 1);
+    return [...requests.requests].sort(
+      (a, b) => rank(a) - rank(b) || (a.created_at < b.created_at ? 1 : -1),
+    );
+  }, [requests.requests]);
+
+  const verdictLabel = useCallback(
+    (v: string | null): string => (v ? t(`requests.verdict.${v}` as Parameters<typeof t>[0]) : ""),
+    [t],
+  );
+  const stateLabel = useCallback(
+    (s: string): string => t(`requests.state.${s}` as Parameters<typeof t>[0]),
+    [t],
   );
 
   if (!open) return null;
@@ -269,6 +410,20 @@ export function AgentTalk({
                 </span>
               )}
             </button>
+            <button
+              className={`btn talk-tab${tab === "requests" ? " talk-tab-active" : ""}`}
+              onClick={() => onTab("requests")}
+              role="tab"
+              aria-selected={tab === "requests"}
+              data-testid="talk-tab-requests"
+            >
+              {t("talk.tab.requests")}
+              {requests.pendingCount > 0 && (
+                <span className="talk-badge" data-testid="requests-pending-count">
+                  {requests.pendingCount}
+                </span>
+              )}
+            </button>
           </div>
           {tab === "threads" && !detail && !creating && (
             <button
@@ -298,7 +453,11 @@ export function AgentTalk({
           </button>
         </div>
         <p className="hint">
-          {tab === "online" ? t("presence.subtitle") : t("talk.subtitle")}
+          {tab === "online"
+            ? t("presence.subtitle")
+            : tab === "requests"
+              ? t("requests.subtitle")
+              : t("talk.subtitle")}
         </p>
         {error && <div className="error">{t("talk.err", { msg: error })}</div>}
 
@@ -323,6 +482,15 @@ export function AgentTalk({
                       <span className="presence-name">
                         {a.agent}
                         <span className={`presence-dot ${a.online ? "on" : "off"}`} aria-hidden="true" />
+                        {requests.pendingAgents.has(a.agent) && (
+                          <span
+                            className="presence-waiting"
+                            title={t("requests.waiting", { agent: a.agent })}
+                            data-testid={`waiting-${a.agent}`}
+                          >
+                            ⏳
+                          </span>
+                        )}
                         <span className="presence-status">
                           {t(
                             a.status === "editing"
@@ -343,17 +511,218 @@ export function AgentTalk({
                         <span key={c.path} className="presence-claim mono">
                           {c.note ? <em title={c.note}>{c.path}</em> : c.path}
                           <button
-                            className="btn presence-release"
-                            onClick={() => void release(a.agent, c.path)}
+                            className="btn presence-ask"
+                            onClick={() => openAsk(a.agent, c.path)}
                             disabled={!workspaceId}
-                            title={t("presence.releaseTitle")}
-                            data-testid={`release-${a.agent}-${c.path}`}
+                            title={t("requests.askTitle")}
+                            data-testid={`ask-${a.agent}-${c.path}`}
                           >
-                            {t("presence.release")}
+                            {t("requests.ask")}
                           </button>
                         </span>
                       ))}
+                      <button
+                        className="btn presence-ask"
+                        onClick={() => openAsk(a.agent, null)}
+                        disabled={!workspaceId}
+                        title={t("requests.askTitle")}
+                        data-testid={`ask-${a.agent}`}
+                      >
+                        {t("requests.ask")}
+                      </button>
                     </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        ) : tab === "requests" ? (
+          <div className="requests-panel" data-testid="requests-panel">
+            {askTarget && (
+              <div className="talk-create requests-ask" data-testid="requests-ask">
+                <div className="requests-ask-head">
+                  <span className="presence-avatar" style={{ background: agentColor(askTarget.agent) }} aria-hidden="true">
+                    {agentInitials(askTarget.agent)}
+                  </span>
+                  <strong>{t("requests.askTo", { agent: askTarget.agent })}</strong>
+                </div>
+                <input
+                  className="talk-input"
+                  placeholder={t("requests.subjectPh")}
+                  value={askSubject}
+                  maxLength={200}
+                  onChange={(e) => setAskSubject(e.target.value)}
+                  data-testid="requests-ask-subject"
+                  autoFocus
+                />
+                <div className="talk-row">
+                  <input
+                    className="talk-input"
+                    placeholder={t("requests.pathPh")}
+                    value={askPath}
+                    onChange={(e) => setAskPath(e.target.value)}
+                    data-testid="requests-ask-path"
+                  />
+                  <input
+                    className="talk-input talk-author"
+                    placeholder={t("talk.field.author")}
+                    value={author}
+                    onChange={(e) => rememberAuthor(e.target.value)}
+                    data-testid="requests-ask-author"
+                  />
+                </div>
+                <input
+                  className="talk-input"
+                  placeholder={t("requests.notePh")}
+                  value={askNote}
+                  maxLength={500}
+                  onChange={(e) => setAskNote(e.target.value)}
+                  data-testid="requests-ask-note"
+                />
+                <div className="talk-row">
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => void sendAsk()}
+                    disabled={busy || !askSubject.trim() || !author.trim()}
+                    data-testid="requests-ask-send"
+                  >
+                    {t("requests.send")}
+                  </button>
+                  <button className="btn" onClick={() => setAskTarget(null)} data-testid="requests-ask-cancel">
+                    {t("requests.cancel")}
+                  </button>
+                </div>
+              </div>
+            )}
+            {requests.requests.length === 0 && !askTarget ? (
+              <p className="hint" data-testid="requests-empty">{t("requests.empty")}</p>
+            ) : (
+              <ul className="requests-list">
+                {orderedRequests.map((r) => (
+                  <li key={r.id} className={`request-item state-${r.state}`} data-testid={`request-${r.id}`}>
+                    <div className="request-head">
+                      <span className="request-fromto mono">
+                        {t("requests.fromTo", { from: r.from_agent, to: r.to_agent ?? "*" })}
+                      </span>
+                      <span className={`request-state st-${r.state}`}>{stateLabel(r.state)}</span>
+                      <span className="request-time mono">{shortTime(r.created_at)}</span>
+                    </div>
+                    <div className="request-subject">{r.subject}</div>
+                    {r.path && <div className="request-path mono">{r.path}</div>}
+                    {r.verdict && (
+                      <div className="request-verdict">
+                        <span className={`request-vd vd-${r.verdict}`}>{verdictLabel(r.verdict)}</span>
+                        {r.limits && <em className="request-limits">{r.limits}</em>}
+                        {r.wait_until && <em className="request-limits">{shortTime(r.wait_until)}</em>}
+                        {r.wait_task && <em className="request-limits">{r.wait_task}</em>}
+                        {r.answered_by && (
+                          <span className="request-answered mono">
+                            {t("requests.answeredBy", { name: r.answered_by })}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {r.thread_id && (
+                      <button
+                        className="btn request-thread"
+                        onClick={() => {
+                          onTab("threads");
+                          void openThread(r.thread_id!);
+                        }}
+                        data-testid={`request-thread-${r.id}`}
+                      >
+                        {t("requests.thread")}
+                      </button>
+                    )}
+                    {r.state === "pending" && r.to_agent && (
+                      <div className="request-actions">
+                        <button
+                          className="btn btn-primary"
+                          onClick={() => void answer(r, "allow")}
+                          data-testid={`request-allow-${r.id}`}
+                        >
+                          {t("requests.allow")}
+                        </button>
+                        <button
+                          className="btn btn-danger"
+                          onClick={() => void answer(r, "deny")}
+                          data-testid={`request-deny-${r.id}`}
+                        >
+                          {t("requests.deny")}
+                        </button>
+                        <button
+                          className="btn"
+                          onClick={() => answerWithLimits(r)}
+                          data-testid={`request-limits-${r.id}`}
+                        >
+                          {t("requests.limits")}
+                        </button>
+                        {waitFor === r.id ? (
+                          <span className="request-waitpick">
+                            <input
+                              type="datetime-local"
+                              className="talk-input request-waitinput"
+                              value={waitVal}
+                              onChange={(e) => setWaitVal(e.target.value)}
+                              data-testid={`request-waitinput-${r.id}`}
+                            />
+                            <button
+                              className="btn btn-primary"
+                              disabled={!waitVal}
+                              onClick={() =>
+                                void answer(r, "wait_until", { waitUntil: localToSqlUtc(waitVal) })
+                              }
+                              data-testid={`request-waitok-${r.id}`}
+                            >
+                              {t("requests.waitOk")}
+                            </button>
+                            <button className="btn" onClick={() => setWaitFor(null)}>
+                              {t("requests.cancel")}
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            className="btn"
+                            onClick={() => {
+                              setWaitFor(r.id);
+                              setWaitVal("");
+                            }}
+                            data-testid={`request-wait-${r.id}`}
+                          >
+                            {t("requests.waitUntil")}
+                          </button>
+                        )}
+                        <button
+                          className="btn"
+                          onClick={() => answerWaitDone(r)}
+                          data-testid={`request-waitdone-${r.id}`}
+                        >
+                          {t("requests.waitDone")}
+                        </button>
+                        {isMe(r.from_agent) && (
+                          <button
+                            className="btn btn-danger"
+                            onClick={() => void withdraw(r)}
+                            data-testid={`request-withdraw-${r.id}`}
+                          >
+                            {t("requests.withdraw")}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {r.state === "answered" &&
+                      r.verdict === "wait_until_done" &&
+                      isMe(r.answered_by) && (
+                        <div className="request-actions">
+                          <button
+                            className="btn btn-primary"
+                            onClick={() => void fulfill(r)}
+                            data-testid={`request-fulfill-${r.id}`}
+                          >
+                            {t("requests.fulfill")}
+                          </button>
+                        </div>
+                      )}
                   </li>
                 ))}
               </ul>

@@ -9,7 +9,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{
-    AgentClaim, AgentMessage, AgentPresence, AgentThread, AppSettings, ClaimOutcome, EdgeDto,
+    AgentClaim, AgentMessage, AgentPresence, AgentRequest, AgentThread, AppSettings, ClaimOutcome, EdgeDto,
     EdgeType, EvidenceDto, FactState, FileEntry,
     NodeDto, NodeKind, NodeNote,
     Origin, SearchHit,
@@ -24,9 +24,10 @@ const MIGRATION_0004: &str = include_str!("../migrations/0004_notes.sql");
 const MIGRATION_0005: &str = include_str!("../migrations/0005_file_mtime.sql");
 const MIGRATION_0006: &str = include_str!("../migrations/0006_agent_talk.sql");
 const MIGRATION_0007: &str = include_str!("../migrations/0007_agent_presence.sql");
+const MIGRATION_0008: &str = include_str!("../migrations/0008_agent_requests.sql");
 
 /// Latest schema version shipped with this build.
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// Open (or create) the index database and apply pending migrations.
 pub fn open_db(path: impl AsRef<Path>) -> Result<Connection, CoreError> {
@@ -82,6 +83,7 @@ pub fn migrate(conn: &Connection) -> Result<u32, CoreError> {
         (5, "file_mtime", MIGRATION_0005),
         (6, "agent_talk", MIGRATION_0006),
         (7, "agent_presence", MIGRATION_0007),
+        (8, "agent_requests", MIGRATION_0008),
     ];
     for (version, name, sql) in migrations {
         if *version <= current {
@@ -592,6 +594,36 @@ pub fn claim_file(
                 granted: false,
                 claim: h.clone(),
                 conflict: Some(h.clone()),
+                blocked_by: None,
+                reason: Some(format!(
+                    "{} is editing this file until {}{} — ask in Agent Talk before touching it",
+                    h.agent,
+                    h.expires_at,
+                    h.note.as_deref().map(|n| format!(" ({n})")).unwrap_or_default()
+                )),
+            });
+        }
+    }
+
+    // Binding verdicts: a pending or restrictive request by THIS agent on
+    // this path blocks its claim until the answerer allows (or the gate
+    // passes). Renewing a claim this agent already holds is always allowed.
+    if holder.is_none() {
+        if let Some(req) = blocking_request(conn, workspace_id, &path, agent)? {
+            let claim = AgentClaim {
+                path: path.clone(),
+                agent: agent.to_string(),
+                note: note.map(|s| s.to_string()),
+                claimed_at: String::new(),
+                expires_at: String::new(),
+                active: false,
+            };
+            return Ok(ClaimOutcome {
+                granted: false,
+                claim,
+                conflict: None,
+                blocked_by: Some(req.clone()),
+                reason: Some(request_block_reason(&req)),
             });
         }
     }
@@ -637,10 +669,26 @@ pub fn claim_file(
         params![workspace_id, path],
         map_claim,
     )?;
+    // If access came from an answered request, surface its limits in reason.
+    let reason = granting_request(conn, workspace_id, &path, agent)?
+        .and_then(|q| match q.verdict.as_deref() {
+            Some("allow_with_limits") => Some(format!(
+                "Allowed by {} with LIMITS you must respect: {}",
+                q.answered_by.as_deref().unwrap_or("?"),
+                q.limits.unwrap_or_default()
+            )),
+            Some("allow") => Some(format!(
+                "Allowed by {} — go ahead",
+                q.answered_by.as_deref().unwrap_or("?")
+            )),
+            _ => None,
+        });
     Ok(ClaimOutcome {
         granted: true,
         claim,
         conflict: None,
+        blocked_by: None,
+        reason,
     })
 }
 
@@ -782,6 +830,344 @@ pub fn remove_presence(
         .map_err(|e| CoreError::Storage(e.to_string()))?;
     tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
     Ok(n > 0)
+}
+
+// ---------------------------------------------------------------------------
+// Agent requests (contract v7, migration 0008): ask before you touch
+// ---------------------------------------------------------------------------
+
+use crate::contract::REQUEST_VERDICTS;
+
+const REQUEST_COLS: &str = "id, from_agent, to_agent, subject, path, state, \
+     verdict, limits, wait_until, wait_task, answered_by, answered_at, \
+     thread_id, created_at";
+
+fn map_request(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRequest> {
+    Ok(AgentRequest {
+        id: r.get(0)?,
+        from_agent: r.get(1)?,
+        to_agent: r.get(2)?,
+        subject: r.get(3)?,
+        path: r.get(4)?,
+        state: r.get(5)?,
+        verdict: r.get(6)?,
+        limits: r.get(7)?,
+        wait_until: r.get(8)?,
+        wait_task: r.get(9)?,
+        answered_by: r.get(10)?,
+        answered_at: r.get(11)?,
+        thread_id: r.get(12)?,
+        created_at: r.get(13)?,
+    })
+}
+
+fn now_sqlite(conn: &Connection) -> Result<String, CoreError> {
+    conn.query_row("SELECT datetime('now')", [], |r| r.get(0))
+        .map_err(|e| CoreError::Storage(e.to_string()))
+}
+
+/// The request that currently forbids `agent` from claiming `path`:
+/// a pending request always blocks (no answer yet); otherwise the most
+/// recently ANSWERED request decides (its verdict may still block).
+pub fn blocking_request(
+    conn: &Connection,
+    workspace_id: &str,
+    path: &str,
+    agent: &str,
+) -> Result<Option<AgentRequest>, CoreError> {
+    let now = now_sqlite(conn)?;
+    let pending = conn
+        .query_row(
+            &format!(
+                "SELECT {REQUEST_COLS} FROM agent_requests \
+                 WHERE workspace_id = ?1 AND path = ?2 AND from_agent = ?3 \
+                   AND state = 'pending' \
+                 ORDER BY created_at DESC LIMIT 1"
+            ),
+            params![workspace_id, path, agent],
+            map_request,
+        )
+        .ok();
+    if pending.is_some() {
+        return Ok(pending);
+    }
+    let answered = conn
+        .query_row(
+            &format!(
+                "SELECT {REQUEST_COLS} FROM agent_requests \
+                 WHERE workspace_id = ?1 AND path = ?2 AND from_agent = ?3 \
+                   AND state = 'answered' \
+                 ORDER BY answered_at DESC, rowid DESC LIMIT 1"
+            ),
+            params![workspace_id, path, agent],
+            map_request,
+        )
+        .ok();
+    Ok(answered.filter(|q| q.blocks(&now)))
+}
+
+/// The newest answered request granting access (for surfacing limits).
+fn granting_request(
+    conn: &Connection,
+    workspace_id: &str,
+    path: &str,
+    agent: &str,
+) -> Result<Option<AgentRequest>, CoreError> {
+    let now = now_sqlite(conn)?;
+    let req = conn
+        .query_row(
+            &format!(
+                "SELECT {REQUEST_COLS} FROM agent_requests \
+                 WHERE workspace_id = ?1 AND path = ?2 AND from_agent = ?3 \
+                   AND state = 'answered' \
+                 ORDER BY answered_at DESC, rowid DESC LIMIT 1"
+            ),
+            params![workspace_id, path, agent],
+            map_request,
+        )
+        .ok();
+    Ok(req.filter(|q| !q.blocks(&now)))
+}
+
+/// Create a request ("may I work on X?") and mirror it into an Agent Talk
+/// thread so the human sees the negotiation as a normal dialog.
+#[allow(clippy::too_many_arguments)]
+pub fn create_request(
+    conn: &Connection,
+    workspace_id: &str,
+    from_agent: &str,
+    to_agent: Option<&str>,
+    subject: &str,
+    rel_path: Option<&str>,
+    note: Option<&str>,
+) -> Result<AgentRequest, CoreError> {
+    let subject = subject.trim();
+    if subject.is_empty() {
+        return Err(CoreError::Parse("request subject must not be empty".into()));
+    }
+    let path = rel_path
+        .map(|p| normalize_claim_path(p))
+        .filter(|p| !p.is_empty());
+    let to = to_agent.map(|a| a.trim()).filter(|a| !a.is_empty());
+    let note = note.map(|n| n.trim()).filter(|n| !n.is_empty());
+
+    let mut body = format!("Запрос: {subject}");
+    if let Some(p) = &path {
+        body.push_str(&format!("\nФайл: {p}"));
+    }
+    if let Some(n) = note {
+        body.push_str(&format!("\nДетали: {n}"));
+    }
+    body.push_str("\n— ответьте fc_agent_answer: разрешить / отклонить / с ограничениями / подождать");
+    let thread = create_thread(
+        conn,
+        workspace_id,
+        &format!("Запрос от {from_agent}: {subject}"),
+        from_agent,
+        "agent",
+        None,
+        &body,
+    )?;
+
+    let id = uuid::Uuid::new_v4().to_string();
+    conn.execute(
+        "INSERT INTO agent_requests (id, workspace_id, from_agent, to_agent, subject, path, thread_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![id, workspace_id, from_agent, to, subject, path, thread.id],
+    )
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    // Asking is presence-worthy: heartbeat as 'asking'.
+    heartbeat(conn, workspace_id, from_agent, None, Some("asking"))?;
+    request_row(conn, &id)?
+        .ok_or_else(|| CoreError::Internal("request vanished after insert".into()))
+}
+
+fn request_row(conn: &Connection, id: &str) -> Result<Option<AgentRequest>, CoreError> {
+    Ok(conn.query_row(
+        &format!("SELECT {REQUEST_COLS} FROM agent_requests WHERE id = ?1"),
+        [id],
+        map_request,
+    )
+    .ok())
+}
+
+/// Answer a pending request with a binding verdict; mirrors into the thread.
+pub fn answer_request(
+    conn: &Connection,
+    request_id: &str,
+    by_agent: &str,
+    verdict: &str,
+    limits: Option<&str>,
+    wait_until: Option<&str>,
+    wait_task: Option<&str>,
+) -> Result<AgentRequest, CoreError> {
+    if !REQUEST_VERDICTS.contains(&verdict) {
+        return Err(CoreError::Parse(format!(
+            "verdict must be one of {}",
+            REQUEST_VERDICTS.join(" | ")
+        )));
+    }
+    let req = request_row(conn, request_id)?
+        .ok_or_else(|| CoreError::NotFound(request_id.to_string()))?;
+    if req.state != "pending" {
+        return Err(CoreError::Parse(format!(
+            "request is already {} — only pending requests can be answered",
+            req.state
+        )));
+    }
+    let limits = limits.map(|s| s.trim()).filter(|s| !s.is_empty());
+    let wait_until = wait_until.map(|s| s.trim()).filter(|s| !s.is_empty());
+    let wait_task = wait_task.map(|s| s.trim()).filter(|s| !s.is_empty());
+    match verdict {
+        "allow_with_limits" if limits.is_none() => {
+            return Err(CoreError::Parse(
+                "allow_with_limits requires limits text".into(),
+            ))
+        }
+        "wait_until" if wait_until.is_none() => {
+            return Err(CoreError::Parse(
+                "wait_until requires an ISO timestamp (YYYY-MM-DD HH:MM:SS)".into(),
+            ))
+        }
+        "wait_until_done" if wait_task.is_none() => {
+            return Err(CoreError::Parse(
+                "wait_until_done requires wait_task describing the task".into(),
+            ))
+        }
+        _ => {}
+    }
+    conn.execute(
+        "UPDATE agent_requests SET state='answered', verdict=?2, limits=?3,
+             wait_until=?4, wait_task=?5, answered_by=?6, answered_at=datetime('now')
+         WHERE id=?1",
+        params![request_id, verdict, limits, wait_until, wait_task, by_agent],
+    )
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    if let Some(tid) = &req.thread_id {
+        let human = match verdict {
+            "allow" => "Разрешаю".to_string(),
+            "deny" => "Отклоняю — не трогай это".to_string(),
+            "allow_with_limits" => format!("Можно, но с ограничениями: {}", limits.unwrap_or("")),
+            "wait_until" => format!("Можно, но подожди до {}", wait_until.unwrap_or("?")),
+            "wait_until_done" => format!(
+                "Можно, но когда закончу задачу: {}",
+                wait_task.unwrap_or("")
+            ),
+            _ => verdict.to_string(),
+        };
+        post_message(conn, tid, by_agent, "agent", &human)?;
+    }
+    request_row(conn, request_id)?
+        .ok_or_else(|| CoreError::Internal("request vanished after answer".into()))
+}
+
+/// Owner marks wait_until_done fulfilled → the asker may proceed now.
+pub fn fulfill_request(
+    conn: &Connection,
+    request_id: &str,
+    by_agent: &str,
+) -> Result<AgentRequest, CoreError> {
+    let req = request_row(conn, request_id)?
+        .ok_or_else(|| CoreError::NotFound(request_id.to_string()))?;
+    if req.answered_by.as_deref() != Some(by_agent) {
+        return Err(CoreError::Parse(format!(
+            "only {} can fulfill this request",
+            req.answered_by.unwrap_or_else(|| "?".into())
+        )));
+    }
+    conn.execute(
+        "UPDATE agent_requests SET state='fulfilled' WHERE id=?1",
+        [request_id],
+    )
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    if let Some(tid) = &req.thread_id {
+        post_message(conn, tid, by_agent, "agent", "Задача завершена — можешь приступать")?;
+    }
+    request_row(conn, request_id)?
+        .ok_or_else(|| CoreError::Internal("request vanished after fulfill".into()))
+}
+
+/// The asker withdraws their request (no longer needed).
+pub fn withdraw_request(
+    conn: &Connection,
+    request_id: &str,
+    by_agent: &str,
+) -> Result<AgentRequest, CoreError> {
+    let req = request_row(conn, request_id)?
+        .ok_or_else(|| CoreError::NotFound(request_id.to_string()))?;
+    if req.from_agent != by_agent {
+        return Err(CoreError::Parse(format!(
+            "only {} can withdraw this request",
+            req.from_agent
+        )));
+    }
+    conn.execute(
+        "UPDATE agent_requests SET state='withdrawn' WHERE id=?1",
+        [request_id],
+    )
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    request_row(conn, request_id)?
+        .ok_or_else(|| CoreError::Internal("request vanished after withdraw".into()))
+}
+
+/// Requests for the UI/agents: live ones (pending/answered) by default.
+pub fn list_requests(
+    conn: &Connection,
+    workspace_id: &str,
+    agent: Option<&str>,
+    include_closed: bool,
+) -> Result<Vec<AgentRequest>, CoreError> {
+    let mut sql = format!(
+        "SELECT {REQUEST_COLS} FROM agent_requests WHERE workspace_id = ?1"
+    );
+    if !include_closed {
+        sql.push_str(" AND state IN ('pending','answered')");
+    }
+    let mut args: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+    args.push(Box::new(workspace_id.to_string()));
+    if let Some(a) = agent {
+        sql.push_str(" AND (from_agent = ?2 OR to_agent = ?2 OR answered_by = ?2)");
+        args.push(Box::new(a.to_string()));
+    }
+    sql.push_str(" ORDER BY CASE state WHEN 'pending' THEN 0 WHEN 'answered' THEN 1 ELSE 2 END, created_at DESC");
+    let mut stmt = conn.prepare(&sql).map_err(|e| CoreError::Storage(e.to_string()))?;
+    let refs: Vec<&dyn rusqlite::types::ToSql> = args.iter().map(|a| a.as_ref()).collect();
+    let rows = stmt
+        .query_map(refs.as_slice(), map_request)
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| CoreError::Storage(e.to_string()))
+}
+
+/// Human-readable explanation of why a claim was blocked by a verdict.
+pub fn request_block_reason(req: &AgentRequest) -> String {
+    match req.state.as_str() {
+        "pending" => format!(
+            "Your request '{}' is still pending — wait for {} to answer (fc_agent_answer) before claiming",
+            req.subject,
+            req.to_agent.as_deref().unwrap_or("the owner")
+        ),
+        "answered" => match req.verdict.as_deref() {
+            Some("deny") => format!(
+                "{} DENIED your request '{}' — do not touch this",
+                req.answered_by.as_deref().unwrap_or("?"),
+                req.subject
+            ),
+            Some("wait_until") => format!(
+                "{} said: wait until {} for '{}'",
+                req.answered_by.as_deref().unwrap_or("?"),
+                req.wait_until.as_deref().unwrap_or("?"),
+                req.subject
+            ),
+            Some("wait_until_done") => format!(
+                "{} said: finish their task first ({}) — then fc_request_fulfill unlocks it",
+                req.answered_by.as_deref().unwrap_or("?"),
+                req.wait_task.as_deref().unwrap_or("?")
+            ),
+            _ => "blocked by a pending request".into(),
+        },
+        _ => "blocked".into(),
+    }
 }
 
 pub fn schema_version(conn: &Connection) -> Result<u32, CoreError> {

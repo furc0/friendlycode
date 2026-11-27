@@ -28,7 +28,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   auto_refresh: true,
 };
 import { invoke, isTauri, listenIndexEvent, MOCK_EDGES, MOCK_NODES } from "./lib/tauri";
-import { usePresence } from "./lib/presence";
+import { usePresence, useRequests } from "./lib/presence";
 import { useI18n } from "./lib/i18n";
 import { LeftPanel } from "./components/LeftPanel";
 import { CenterMap } from "./components/CenterMap";
@@ -87,18 +87,25 @@ export default function App() {
     () =>
       typeof window !== "undefined" &&
       (new URLSearchParams(window.location.search).get("talk") === "1" ||
-        new URLSearchParams(window.location.search).get("ptab") === "online"),
+        new URLSearchParams(window.location.search).get("ptab") === "online" ||
+        new URLSearchParams(window.location.search).get("ptab") === "requests"),
   );
   const talkUnread = useTalkUnread(workspace?.workspace_id ?? null);
   // Agent presence (contract v6): who is online and which files they edit.
   // Polled for the whole workspace (5 s) — map markers and the header
   // indicator work regardless of the selected node or the dialog state.
   const presence = usePresence(workspace?.workspace_id ?? null);
+  // Agent requests (contract v7): live negotiations, polled on the same
+  // 5 s cadence — the tab badge and ⏳ markers work while the dialog is shut.
+  const requests = useRequests(workspace?.workspace_id ?? null);
   const [talkTab, setTalkTab] = useState<TalkTab>(
     typeof window !== "undefined" &&
       new URLSearchParams(window.location.search).get("ptab") === "online"
       ? "online"
-      : "threads",
+      : typeof window !== "undefined" &&
+          new URLSearchParams(window.location.search).get("ptab") === "requests"
+        ? "requests"
+        : "threads",
   );
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   // Files related to the selected symbol (its file + incoming/outgoing
@@ -744,9 +751,13 @@ export default function App() {
             data-testid="talk-open"
           >
             {t("talk.btn")}
-            {talkUnread > 0 && (
-              <span className="talk-badge" data-testid="talk-badge">
-                {talkUnread}
+            {talkUnread + requests.pendingCount > 0 && (
+              <span
+                className="talk-badge"
+                title={t("presence.requestsBadgeTitle")}
+                data-testid="talk-badge"
+              >
+                {talkUnread + requests.pendingCount}
               </span>
             )}
           </button>
@@ -922,6 +933,7 @@ export default function App() {
           selectedId ? nodes.find((n) => n.id === selectedId)?.qualified_name ?? null : null
         }
         presence={presence}
+        requests={requests}
         tab={talkTab}
         onTab={setTalkTab}
       />

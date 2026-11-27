@@ -5,7 +5,7 @@
 use rusqlite::Connection;
 
 use crate::contract::{
-    AgentMessage, AgentPresence, AgentThread, AppSettings, ClaimOutcome, EditorTarget, IndexEvent,
+    AgentMessage, AgentPresence, AgentRequest, AgentThread, AppSettings, ClaimOutcome, EditorTarget, IndexEvent,
     Neighborhood, NodeDetail, NodeNote, SearchHit, SourceSnippet, WorkspaceInfo,
 };
 use crate::error::CoreError;
@@ -439,6 +439,71 @@ pub fn presence_list(
     workspace_id: &str,
 ) -> Result<Vec<AgentPresence>, CoreError> {
     storage::presence_snapshot(conn, workspace_id)
+}
+
+// ---------------------------------------------------------------------------
+// Agent requests (contract v7): ask before you touch
+// ---------------------------------------------------------------------------
+
+/// Ask permission to work on a file/task (fc_agent_ask). Mirrors into an
+/// Agent Talk thread so the human sees the negotiation.
+pub fn agent_ask(
+    conn: &Connection,
+    workspace_id: &str,
+    from_agent: &str,
+    to_agent: Option<&str>,
+    subject: &str,
+    rel_path: Option<&str>,
+    note: Option<&str>,
+) -> Result<AgentRequest, CoreError> {
+    let from = clean_author(from_agent)?;
+    let to = to_agent.map(clean_author).transpose()?;
+    storage::create_request(conn, workspace_id, &from, to.as_deref(), subject, rel_path, note)
+}
+
+/// Answer a pending request with a binding verdict (fc_agent_answer).
+#[allow(clippy::too_many_arguments)]
+pub fn agent_answer(
+    conn: &Connection,
+    request_id: &str,
+    by_agent: &str,
+    verdict: &str,
+    limits: Option<&str>,
+    wait_until: Option<&str>,
+    wait_task: Option<&str>,
+) -> Result<AgentRequest, CoreError> {
+    let by = clean_author(by_agent)?;
+    storage::answer_request(conn, request_id, &by, verdict, limits, wait_until, wait_task)
+}
+
+/// Mark a wait_until_done request fulfilled (fc_request_fulfill).
+pub fn request_fulfill(
+    conn: &Connection,
+    request_id: &str,
+    by_agent: &str,
+) -> Result<AgentRequest, CoreError> {
+    let by = clean_author(by_agent)?;
+    storage::fulfill_request(conn, request_id, &by)
+}
+
+/// Withdraw one's own request (fc_request_withdraw).
+pub fn request_withdraw(
+    conn: &Connection,
+    request_id: &str,
+    by_agent: &str,
+) -> Result<AgentRequest, CoreError> {
+    let by = clean_author(by_agent)?;
+    storage::withdraw_request(conn, request_id, &by)
+}
+
+/// Live requests (pending/answered), optionally filtered by agent.
+pub fn request_list(
+    conn: &Connection,
+    workspace_id: &str,
+    agent: Option<&str>,
+    include_closed: bool,
+) -> Result<Vec<AgentRequest>, CoreError> {
+    storage::list_requests(conn, workspace_id, agent, include_closed)
 }
 
 /// Max lines returned by get_source_snippet (UI panel bound).

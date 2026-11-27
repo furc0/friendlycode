@@ -168,13 +168,17 @@ fn remove_presence_forgets_agent() {
 fn presence_tables_migrated() {
     let conn = storage::open_db_memory().unwrap();
     assert_eq!(storage::schema_version(&conn).unwrap(), storage::SCHEMA_VERSION);
-    assert_eq!(storage::SCHEMA_VERSION, 7);
+    assert_eq!(storage::SCHEMA_VERSION, 8);
     let n: i64 = conn
         .query_row("SELECT COUNT(*) FROM agent_presence", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 0);
     let n: i64 = conn
         .query_row("SELECT COUNT(*) FROM agent_claims", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
+    let n: i64 = conn
+        .query_row("SELECT COUNT(*) FROM agent_requests", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 0);
 }

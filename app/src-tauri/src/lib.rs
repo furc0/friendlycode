@@ -23,8 +23,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use fc_core::commands;
 use fc_core::contract::{
-    AgentMessage, AgentPresence, AgentThread, AgentThreadDetail, AgentThreadQuery, AppSettings,
-    ChildrenQuery, CreateAgentThread, FileGraphQuery, FileGraphResult, IndexEvent,
+    AgentMessage, AgentPresence, AgentRequest, AgentThread, AgentThreadDetail, AgentThreadQuery,
+    AppSettings, ChildrenQuery, CreateAgentThread, FileGraphQuery, FileGraphResult, IndexEvent,
     ListAgentThreads, ListFilesQuery, Neighborhood, NeighborhoodQuery, NodeDetail,
     NodeDetailQuery, NodeDto, NodeNote, NodeNoteQuery, OpenWorkspace, PostAgentMessage,
     SearchHit, SearchQuery, SetAgentThreadState, SetNodeNote, SourceSnippet,
@@ -596,6 +596,152 @@ fn agent_release(
 }
 
 // ---------------------------------------------------------------------------
+// Agent requests (contract v7): ask before you touch
+// ---------------------------------------------------------------------------
+
+/// Tolerant shape for `agent_ask`: `{ query: { workspace_id, from_agent,
+/// to_agent?, subject, path?, note? } }`.
+#[derive(Debug, Deserialize)]
+struct AgentAskQuery {
+    contract_version: u32,
+    #[serde(alias = "workspaceId")]
+    workspace_id: String,
+    #[serde(alias = "fromAgent")]
+    from_agent: String,
+    #[serde(alias = "toAgent")]
+    to_agent: Option<String>,
+    subject: String,
+    path: Option<String>,
+    note: Option<String>,
+}
+
+/// Tolerant shape for `agent_answer`: `{ query: { request_id, by_agent,
+/// verdict, limits?, wait_until?, wait_task? } }`.
+#[derive(Debug, Deserialize)]
+struct AgentAnswerQuery {
+    contract_version: u32,
+    #[serde(alias = "requestId")]
+    request_id: String,
+    #[serde(alias = "byAgent")]
+    by_agent: String,
+    verdict: String,
+    limits: Option<String>,
+    #[serde(alias = "waitUntil")]
+    wait_until: Option<String>,
+    #[serde(alias = "waitTask")]
+    wait_task: Option<String>,
+}
+
+/// Tolerant shape for `request_fulfill` / `request_withdraw`:
+/// `{ query: { request_id, by_agent } }`.
+#[derive(Debug, Deserialize)]
+struct RequestActorQuery {
+    contract_version: u32,
+    #[serde(alias = "requestId")]
+    request_id: String,
+    #[serde(alias = "byAgent")]
+    by_agent: String,
+}
+
+/// Tolerant shape for `request_list`: `{ query: { workspace_id, agent?,
+/// include_closed? } }`.
+#[derive(Debug, Deserialize)]
+struct RequestListQuery {
+    contract_version: u32,
+    #[serde(alias = "workspaceId")]
+    workspace_id: String,
+    agent: Option<String>,
+    #[serde(alias = "includeClosed")]
+    include_closed: Option<bool>,
+}
+
+/// Ask permission to work on a file/task (mirrors into an Agent Talk thread).
+#[tauri::command]
+fn agent_ask(
+    query: AgentAskQuery,
+    state: State<'_, AppState>,
+) -> Result<AgentRequest, String> {
+    require_version("agent_ask", query.contract_version)?;
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    commands::agent_ask(
+        conn,
+        &query.workspace_id,
+        &query.from_agent,
+        query.to_agent.as_deref(),
+        &query.subject,
+        query.path.as_deref(),
+        query.note.as_deref(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Answer a pending request with a binding verdict.
+#[tauri::command]
+fn agent_answer(
+    query: AgentAnswerQuery,
+    state: State<'_, AppState>,
+) -> Result<AgentRequest, String> {
+    require_version("agent_answer", query.contract_version)?;
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    commands::agent_answer(
+        conn,
+        &query.request_id,
+        &query.by_agent,
+        &query.verdict,
+        query.limits.as_deref(),
+        query.wait_until.as_deref(),
+        query.wait_task.as_deref(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Mark a wait_until_done request fulfilled by its answerer.
+#[tauri::command]
+fn request_fulfill(
+    query: RequestActorQuery,
+    state: State<'_, AppState>,
+) -> Result<AgentRequest, String> {
+    require_version("request_fulfill", query.contract_version)?;
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    commands::request_fulfill(conn, &query.request_id, &query.by_agent)
+        .map_err(|e| e.to_string())
+}
+
+/// Withdraw one's own request.
+#[tauri::command]
+fn request_withdraw(
+    query: RequestActorQuery,
+    state: State<'_, AppState>,
+) -> Result<AgentRequest, String> {
+    require_version("request_withdraw", query.contract_version)?;
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    commands::request_withdraw(conn, &query.request_id, &query.by_agent)
+        .map_err(|e| e.to_string())
+}
+
+/// Live requests (pending/answered), optionally filtered by agent.
+#[tauri::command]
+fn request_list(
+    query: RequestListQuery,
+    state: State<'_, AppState>,
+) -> Result<Vec<AgentRequest>, String> {
+    require_version("request_list", query.contract_version)?;
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    commands::request_list(
+        conn,
+        &query.workspace_id,
+        query.agent.as_deref(),
+        query.include_closed.unwrap_or(false),
+    )
+    .map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
 // Settings + auto-refresh file-watcher (contract v3)
 // ---------------------------------------------------------------------------
 
@@ -838,6 +984,11 @@ pub fn run() {
             delete_agent_thread,
             presence_list,
             agent_release,
+            agent_ask,
+            agent_answer,
+            request_fulfill,
+            request_withdraw,
+            request_list,
             get_settings,
             set_settings
         ])

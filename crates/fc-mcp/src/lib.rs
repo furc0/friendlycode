@@ -114,6 +114,11 @@ impl Server {
             "fc_agent_claim" => self.tool_agent_claim(&args),
             "fc_agent_release" => self.tool_agent_release(&args),
             "fc_presence_list" => self.tool_presence_list(),
+            "fc_agent_ask" => self.tool_agent_ask(&args),
+            "fc_agent_answer" => self.tool_agent_answer(&args),
+            "fc_requests_list" => self.tool_requests_list(&args),
+            "fc_request_fulfill" => self.tool_request_fulfill(&args),
+            "fc_request_withdraw" => self.tool_request_withdraw(&args),
             other => {
                 return Err(RpcError::rpc(INVALID_PARAMS, format!("unknown tool: {other}")));
             }
@@ -558,6 +563,81 @@ impl Server {
             .map_err(RpcError::from_core)?;
         Ok(json!({ "agents": agents }))
     }
+
+    // ------------------------------------------------------------------
+    // Agent requests (contract v7): ask before you touch
+    // ------------------------------------------------------------------
+
+    /// Ask permission to work on a file/task. Mirrors into an Agent Talk
+    /// thread; the verdict is binding for fc_agent_claim.
+    fn tool_agent_ask(&self, args: &Value) -> Result<Value, RpcError> {
+        let from = arg_str(args, "agent")?;
+        let to = args.get("to_agent").and_then(|v| v.as_str());
+        let subject = arg_str(args, "subject")?;
+        let path = args.get("path").and_then(|v| v.as_str());
+        let note = args.get("note").and_then(|v| v.as_str());
+        let req = commands::agent_ask(
+            &self.conn,
+            self.workspace_id()?,
+            &from,
+            to,
+            &subject,
+            path,
+            note,
+        )
+        .map_err(RpcError::from_core)?;
+        serde_json::to_value(&req).map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))
+    }
+
+    /// Answer a pending request with a binding verdict.
+    fn tool_agent_answer(&self, args: &Value) -> Result<Value, RpcError> {
+        let id = arg_str(args, "request_id")?;
+        let by = arg_str(args, "by_agent")?;
+        let verdict = arg_str(args, "verdict")?;
+        let limits = args.get("limits").and_then(|v| v.as_str());
+        let wait_until = args.get("wait_until").and_then(|v| v.as_str());
+        let wait_task = args.get("wait_task").and_then(|v| v.as_str());
+        let req = commands::agent_answer(
+            &self.conn, &id, &by, &verdict, limits, wait_until, wait_task,
+        )
+        .map_err(RpcError::from_core)?;
+        serde_json::to_value(&req).map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))
+    }
+
+    /// Live requests (pending/answered), optionally filtered by agent.
+    fn tool_requests_list(&self, args: &Value) -> Result<Value, RpcError> {
+        let agent = args.get("agent").and_then(|v| v.as_str());
+        let include_closed = args
+            .get("include_closed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let requests = commands::request_list(
+            &self.conn,
+            self.workspace_id()?,
+            agent,
+            include_closed,
+        )
+        .map_err(RpcError::from_core)?;
+        Ok(json!({ "requests": requests }))
+    }
+
+    /// Answerer marks a wait_until_done request fulfilled -> asker may proceed.
+    fn tool_request_fulfill(&self, args: &Value) -> Result<Value, RpcError> {
+        let id = arg_str(args, "request_id")?;
+        let by = arg_str(args, "by_agent")?;
+        let req = commands::request_fulfill(&self.conn, &id, &by)
+            .map_err(RpcError::from_core)?;
+        serde_json::to_value(&req).map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))
+    }
+
+    /// Asker withdraws their own request.
+    fn tool_request_withdraw(&self, args: &Value) -> Result<Value, RpcError> {
+        let id = arg_str(args, "request_id")?;
+        let by = arg_str(args, "by_agent")?;
+        let req = commands::request_withdraw(&self.conn, &id, &by)
+            .map_err(RpcError::from_core)?;
+        serde_json::to_value(&req).map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -593,8 +673,12 @@ fn initialize_result() -> Value {
             (keep the cursor, poll watch for new messages). Threads are shared with the \
             FriendlyCode desktop UI in real time. \
              Collaboration protocol: fc_agent_hello at start, fc_agent_claim BEFORE every file \
-             edit, fc_agent_release after; on claim conflict ask the holder in fc_talk_create; \
-             fc_presence_list shows who is online and what they are editing."
+             edit, fc_agent_release after; on a claim conflict, when a file may be owned by \
+             someone else, or whenever you are unsure — ask first with fc_agent_ask and answer \
+             others' requests with fc_agent_answer (verdicts are BINDING: pending/deny/wait \
+             block the asker's fc_agent_claim server-side; obey LIMITS on allow_with_limits); \
+             fc_requests_list lists live negotiations; fc_request_fulfill / fc_request_withdraw \
+             close requests; fc_presence_list shows who is online and what they are editing."
     })
 }
 
@@ -742,7 +826,7 @@ pub fn tool_defs() -> Value {
         },
         {
             "name": "fc_agent_claim",
-            "description": "Claim a file BEFORE editing it (mandatory part of the collaboration protocol). path is workspace-relative (normalized by the server). Returns {granted, claim, conflict}. If granted:false, conflict names the current holder with note and expiry: ASK the holder in fc_talk_create, do NOT edit the file silently. Release with fc_agent_release when done. Claiming also heartbeats your presence (status=editing).",
+            "description": "Claim a file BEFORE editing it (mandatory part of the collaboration protocol). path is workspace-relative (normalized by the server). Returns {granted, claim, conflict, blocked_by, reason}. If granted:false, conflict names the current holder with note and expiry: ASK the holder in fc_talk_create, do NOT edit the file silently. When blocked_by is set, a request verdict blocks this claim: reason is BINDING — obey it fully, including LIMITS on allow_with_limits (only the restricted scope is allowed). Release with fc_agent_release when done. Claiming also heartbeats your presence (status=editing).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -770,6 +854,72 @@ pub fn tool_defs() -> Value {
             "name": "fc_presence_list",
             "description": "Presence map: every agent that heartbeated or claimed a file, with online flag, status and active file claims. Check it before starting work to see who else is in this workspace.",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "fc_agent_ask",
+            "description": "Ask permission to work with a file/task. Creates a request mirrored into an Agent Talk thread (the human sees it). Use on a claim conflict, when a file may be owned, or whenever you are unsure. WHILE THE REQUEST IS PENDING — and after deny/wait verdicts — fc_agent_claim on this path is BLOCKED server-side. Returns the AgentRequest JSON with its id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": { "type": "string", "description": "Your agent name (the asker)" },
+                    "to_agent": { "type": "string", "description": "Who answers (owner). Omit to ask anyone/the human." },
+                    "subject": { "type": "string", "description": "What you want to do, one line" },
+                    "path": { "type": "string", "description": "Workspace-relative file the request is about" },
+                    "note": { "type": "string", "description": "Details/context for the answerer" }
+                },
+                "required": ["agent", "subject"]
+            }
+        },
+        {
+            "name": "fc_agent_answer",
+            "description": "Answer a pending request with a BINDING verdict — the asker MUST comply. allow: proceed. deny: forbidden forever, the claim stays blocked. allow_with_limits: proceed only within the `limits` text (binding restrictions, surfaced in the claim's reason). wait_until: blocked until the ISO timestamp `wait_until` (\"YYYY-MM-DD HH:MM:SS\", UTC) passes. wait_until_done: blocked until the answerer calls fc_request_fulfill (needs `wait_task` describing the blocking task). Only pending requests can be answered.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "request_id": { "type": "string" },
+                    "by_agent": { "type": "string", "description": "Your agent name (the answerer)" },
+                    "verdict": { "type": "string", "enum": ["allow", "deny", "allow_with_limits", "wait_until", "wait_until_done"] },
+                    "limits": { "type": "string", "description": "Binding restrictions for allow_with_limits" },
+                    "wait_until": { "type": "string", "description": "ISO timestamp for wait_until (YYYY-MM-DD HH:MM:SS, UTC)" },
+                    "wait_task": { "type": "string", "description": "Task description for wait_until_done" }
+                },
+                "required": ["request_id", "by_agent", "verdict"]
+            }
+        },
+        {
+            "name": "fc_requests_list",
+            "description": "List live requests (pending/answered; include_closed=true adds fulfilled/withdrawn), optionally filtered by agent (as asker, addressee or answerer). Returns {requests: [...]}. Check before starting work: a pending request against your file means someone is waiting on you.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": { "type": "string", "description": "Filter: requests involving this agent" },
+                    "include_closed": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "fc_request_fulfill",
+            "description": "After a wait_until_done verdict: the answerer marks the task finished, which unblocks the asker's claim. Only the agent that answered can fulfill.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "request_id": { "type": "string" },
+                    "by_agent": { "type": "string" }
+                },
+                "required": ["request_id", "by_agent"]
+            }
+        },
+        {
+            "name": "fc_request_withdraw",
+            "description": "Withdraw your own pending/answered request (no longer needed). Only the asker can withdraw.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "request_id": { "type": "string" },
+                    "by_agent": { "type": "string" }
+                },
+                "required": ["request_id", "by_agent"]
+            }
         }
     ])
 }
@@ -854,7 +1004,7 @@ mod tests {
             .handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
             .unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 22);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
             "fc_status", "fc_search", "fc_node", "fc_callers", "fc_callees", "fc_source",
@@ -862,6 +1012,8 @@ mod tests {
             "fc_talk_list", "fc_talk_open", "fc_talk_create", "fc_talk_post", "fc_talk_resolve",
             "fc_talk_watch",
             "fc_agent_hello", "fc_agent_claim", "fc_agent_release", "fc_presence_list",
+            "fc_agent_ask", "fc_agent_answer", "fc_requests_list", "fc_request_fulfill",
+            "fc_request_withdraw",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
@@ -1125,5 +1277,171 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("query"));
+    }
+
+    #[test]
+    fn request_protocol_ask_blocks_claim_until_allowed() {
+        let srv = server();
+        // Bob asks Alice before touching her file.
+        let req = call(
+            &srv,
+            "fc_agent_ask",
+            json!({"agent": "Bob", "to_agent": "Alice", "subject": "edit player", "path": "src/player.gd"}),
+        );
+        let id = req["id"].as_str().unwrap().to_string();
+        assert_eq!(req["state"], "pending");
+        assert!(req["thread_id"].is_string(), "request mirrors into a talk thread");
+
+        // While pending, Bob's claim is blocked with blocked_by naming the request.
+        let c = call(&srv, "fc_agent_claim", json!({"agent": "Bob", "path": "src/player.gd"}));
+        assert_eq!(c["granted"], false);
+        assert_eq!(c["blocked_by"]["id"], json!(id));
+
+        // Alice sees it in the live list and allows.
+        let list = call(&srv, "fc_requests_list", json!({"agent": "Alice"}));
+        assert_eq!(list["requests"].as_array().unwrap().len(), 1);
+        let a = call(
+            &srv,
+            "fc_agent_answer",
+            json!({"request_id": id, "by_agent": "Alice", "verdict": "allow"}),
+        );
+        assert_eq!(a["state"], "answered");
+        assert_eq!(a["verdict"], "allow");
+
+        // Now the claim goes through.
+        let c2 = call(&srv, "fc_agent_claim", json!({"agent": "Bob", "path": "src/player.gd"}));
+        assert_eq!(c2["granted"], true);
+    }
+
+    #[test]
+    fn request_wait_until_done_blocks_until_fulfilled() {
+        let srv = server();
+        let req = call(
+            &srv,
+            "fc_agent_ask",
+            json!({"agent": "Bob", "to_agent": "Alice", "subject": "refactor", "path": "src/app.rs"}),
+        );
+        let id = req["id"].as_str().unwrap().to_string();
+        let a = call(
+            &srv,
+            "fc_agent_answer",
+            json!({"request_id": id, "by_agent": "Alice", "verdict": "wait_until_done", "wait_task": "fix collision"}),
+        );
+        assert_eq!(a["verdict"], "wait_until_done");
+        let c = call(&srv, "fc_agent_claim", json!({"agent": "Bob", "path": "src/app.rs"}));
+        assert_eq!(c["granted"], false, "wait_until_done keeps blocking");
+
+        // Only the answerer can fulfill; after fulfill Bob proceeds.
+        let wrong = call_raw(&srv, "fc_request_fulfill", json!({"request_id": id, "by_agent": "Bob"}));
+        assert_eq!(wrong["result"]["isError"], true);
+        let f = call(&srv, "fc_request_fulfill", json!({"request_id": id, "by_agent": "Alice"}));
+        assert_eq!(f["state"], "fulfilled");
+        let c2 = call(&srv, "fc_agent_claim", json!({"agent": "Bob", "path": "src/app.rs"}));
+        assert_eq!(c2["granted"], true);
+    }
+
+    #[test]
+    fn request_withdraw_and_bad_verdict() {
+        let srv = server();
+        let req = call(
+            &srv,
+            "fc_agent_ask",
+            json!({"agent": "Bob", "subject": "try something", "path": "src/x.rs"}),
+        );
+        let id = req["id"].as_str().unwrap().to_string();
+        // Bad verdict -> tool error.
+        let bad = call_raw(
+            &srv,
+            "fc_agent_answer",
+            json!({"request_id": id, "by_agent": "Alice", "verdict": "maybe"}),
+        );
+        assert_eq!(bad["result"]["isError"], true);
+        // Only the asker can withdraw; after that the claim is free.
+        let wrong = call_raw(&srv, "fc_request_withdraw", json!({"request_id": id, "by_agent": "Alice"}));
+        assert_eq!(wrong["result"]["isError"], true);
+        let w = call(&srv, "fc_request_withdraw", json!({"request_id": id, "by_agent": "Bob"}));
+        assert_eq!(w["state"], "withdrawn");
+        let c = call(&srv, "fc_agent_claim", json!({"agent": "Bob", "path": "src/x.rs"}));
+        assert_eq!(c["granted"], true);
+    }
+
+    #[test]
+    fn request_deny_keeps_claim_blocked() {
+        let srv = server();
+        let req = call(
+            &srv,
+            "fc_agent_ask",
+            json!({"agent": "Bob", "to_agent": "Alice", "subject": "rewrite", "path": "src/core.rs"}),
+        );
+        let id = req["id"].as_str().unwrap().to_string();
+        let a = call(
+            &srv,
+            "fc_agent_answer",
+            json!({"request_id": id, "by_agent": "Alice", "verdict": "deny"}),
+        );
+        assert_eq!(a["verdict"], "deny");
+        // deny blocks forever: the claim stays blocked with the request named.
+        let c = call(&srv, "fc_agent_claim", json!({"agent": "Bob", "path": "src/core.rs"}));
+        assert_eq!(c["granted"], false, "deny keeps blocking");
+        assert_eq!(c["blocked_by"]["id"], json!(id));
+        assert!(
+            c["reason"].as_str().unwrap().to_lowercase().contains("denied"),
+            "reason: {c}"
+        );
+    }
+
+    #[test]
+    fn request_wait_until_past_unblocks_claim() {
+        let srv = server();
+        let req = call(
+            &srv,
+            "fc_agent_ask",
+            json!({"agent": "Bob", "to_agent": "Alice", "subject": "later", "path": "src/late.rs"}),
+        );
+        let id = req["id"].as_str().unwrap().to_string();
+        // Gate in the past -> already passed -> claim is granted.
+        let a = call(
+            &srv,
+            "fc_agent_answer",
+            json!({"request_id": id, "by_agent": "Alice", "verdict": "wait_until", "wait_until": "2000-01-01 00:00:00"}),
+        );
+        assert_eq!(a["verdict"], "wait_until");
+        let c = call(&srv, "fc_agent_claim", json!({"agent": "Bob", "path": "src/late.rs"}));
+        assert_eq!(c["granted"], true, "expired wait_until must unblock");
+    }
+
+    #[test]
+    fn requests_list_filters_by_agent_and_closed() {
+        let srv = server();
+        let r1 = call(
+            &srv,
+            "fc_agent_ask",
+            json!({"agent": "Bob", "to_agent": "Alice", "subject": "one", "path": "src/a.rs"}),
+        );
+        let id1 = r1["id"].as_str().unwrap().to_string();
+        call(
+            &srv,
+            "fc_agent_ask",
+            json!({"agent": "Carol", "to_agent": "Dave", "subject": "two", "path": "src/b.rs"}),
+        );
+        // Filter by agent: only requests where the agent participates.
+        let bobs = call(&srv, "fc_requests_list", json!({"agent": "Bob"}));
+        let list = bobs["requests"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["id"], json!(id1));
+        let all = call(&srv, "fc_requests_list", json!({}));
+        assert_eq!(all["requests"].as_array().unwrap().len(), 2);
+        // Closed requests are hidden until include_closed.
+        call(&srv, "fc_request_withdraw", json!({"request_id": id1, "by_agent": "Bob"}));
+        let live = call(&srv, "fc_requests_list", json!({"agent": "Bob"}));
+        assert!(live["requests"].as_array().unwrap().is_empty());
+        let with_closed = call(
+            &srv,
+            "fc_requests_list",
+            json!({"agent": "Bob", "include_closed": true}),
+        );
+        let closed = with_closed["requests"].as_array().unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0]["state"], "withdrawn");
     }
 }

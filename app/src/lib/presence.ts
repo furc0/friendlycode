@@ -10,6 +10,7 @@ import {
   CONTRACT_VERSION,
   type AgentClaim,
   type AgentPresence,
+  type AgentRequest,
 } from "../types/contract";
 import { invoke } from "./tauri";
 
@@ -152,4 +153,146 @@ export async function releaseClaim(
       path,
     },
   });
+}
+
+// ---------------------------------------------------------------------------
+// Agent requests (contract v7): ask before you touch
+// ---------------------------------------------------------------------------
+
+/** Ask an agent for permission to work on a file/task (agent_ask). */
+export async function askAgent(q: {
+  workspaceId: string;
+  from: string;
+  to?: string | null;
+  subject: string;
+  path?: string | null;
+  note?: string | null;
+}): Promise<AgentRequest> {
+  return invoke<AgentRequest>("agent_ask", {
+    query: {
+      contract_version: CONTRACT_VERSION,
+      workspace_id: q.workspaceId,
+      from_agent: q.from,
+      to_agent: q.to ?? null,
+      subject: q.subject,
+      path: q.path ?? null,
+      note: q.note ?? null,
+    },
+  });
+}
+
+/** Answer a pending request with a binding verdict (agent_answer). */
+export async function answerRequest(q: {
+  requestId: string;
+  by: string;
+  verdict: string;
+  limits?: string | null;
+  waitUntil?: string | null;
+  waitTask?: string | null;
+}): Promise<AgentRequest> {
+  return invoke<AgentRequest>("agent_answer", {
+    query: {
+      contract_version: CONTRACT_VERSION,
+      request_id: q.requestId,
+      by_agent: q.by,
+      verdict: q.verdict,
+      limits: q.limits ?? null,
+      wait_until: q.waitUntil ?? null,
+      wait_task: q.waitTask ?? null,
+    },
+  });
+}
+
+/** Mark a wait_until_done request fulfilled (request_fulfill). */
+export async function fulfillRequest(
+  requestId: string,
+  by: string,
+): Promise<AgentRequest> {
+  return invoke<AgentRequest>("request_fulfill", {
+    query: {
+      contract_version: CONTRACT_VERSION,
+      request_id: requestId,
+      by_agent: by,
+    },
+  });
+}
+
+/** Withdraw one's own request (request_withdraw). */
+export async function withdrawRequest(
+  requestId: string,
+  by: string,
+): Promise<AgentRequest> {
+  return invoke<AgentRequest>("request_withdraw", {
+    query: {
+      contract_version: CONTRACT_VERSION,
+      request_id: requestId,
+      by_agent: by,
+    },
+  });
+}
+
+export interface RequestsState {
+  /** Live requests (pending/answered), newest first. */
+  requests: AgentRequest[];
+  /** Requests waiting for an answer (drives the tab badge). */
+  pendingCount: number;
+  /** Agent names that have a pending request (⏳ in the online panel). */
+  pendingAgents: Set<string>;
+  /** Re-fetch now (after asking or answering). */
+  refresh: () => Promise<void>;
+}
+
+/** Poll live negotiation requests while `workspaceId` is set — same 5 s
+ *  cadence as presence/threads. Polled app-wide so the pending badge and
+ *  the ⏳ markers work while the dialog is closed. */
+export function useRequests(workspaceId: string | null): RequestsState {
+  const [requests, setRequests] = useState<AgentRequest[]>([]);
+  const cancelledRef = useRef(false);
+
+  const refresh = useCallback(async () => {
+    if (!workspaceId) return;
+    try {
+      const list = await invoke<AgentRequest[]>("request_list", {
+        query: {
+          contract_version: CONTRACT_VERSION,
+          workspace_id: workspaceId,
+          agent: null,
+          include_closed: false,
+        },
+      });
+      if (!cancelledRef.current) setRequests(Array.isArray(list) ? list : []);
+    } catch {
+      // Shell without the requests command (or db not ready): no requests.
+      if (!cancelledRef.current) setRequests([]);
+    }
+  }, [workspaceId]);
+
+  useEffect(() => {
+    cancelledRef.current = false;
+    if (!workspaceId) {
+      setRequests([]);
+      return;
+    }
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), PRESENCE_POLL_MS);
+    return () => {
+      cancelledRef.current = true;
+      window.clearInterval(timer);
+    };
+  }, [workspaceId, refresh]);
+
+  const pendingCount = useMemo(
+    () => requests.filter((r) => r.state === "pending").length,
+    [requests],
+  );
+
+  const pendingAgents = useMemo(() => {
+    const s = new Set<string>();
+    for (const r of requests) {
+      if (r.state === "pending") s.add(r.from_agent);
+    }
+    return s;
+  }, [requests]);
+
+  return { requests, pendingCount, pendingAgents, refresh };
 }
