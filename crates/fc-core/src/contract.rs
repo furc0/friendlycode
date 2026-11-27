@@ -352,6 +352,8 @@ pub struct NodeDetail {
     pub node: NodeDto,
     /// File the node is located in (None for workspace/module nodes).
     pub file: Option<FileEntry>,
+    /// User note attached to the node (None when no note exists).
+    pub note: Option<NodeNote>,
     /// Edges pointing at the node (callers, tests, …) with evidence.
     pub incoming: Vec<EdgeDto>,
     /// Edges leaving the node (callees, contains, …) with evidence.
@@ -448,6 +450,53 @@ impl Versioned for AppSettings {
     }
 }
 
+/// User note attached to a graph node (contract v4, migration 0004).
+/// One note per node; the body is plain text (Obsidian-style).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeNote {
+    pub node_id: String,
+    pub body: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Read the note of one node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeNoteQuery {
+    pub contract_version: u32,
+    pub node_id: String,
+}
+
+impl Versioned for NodeNoteQuery {
+    fn version(&self) -> u32 {
+        self.contract_version
+    }
+}
+
+/// Create/update the note of one node. Blank body deletes the note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetNodeNote {
+    pub contract_version: u32,
+    pub node_id: String,
+    pub body: String,
+}
+
+impl SetNodeNote {
+    pub fn new(node_id: impl Into<String>, body: impl Into<String>) -> Self {
+        Self {
+            contract_version: CONTRACT_VERSION,
+            node_id: node_id.into(),
+            body: body.into(),
+        }
+    }
+}
+
+impl Versioned for SetNodeNote {
+    fn version(&self) -> u32 {
+        self.contract_version
+    }
+}
+
 /// Progress/cancellation events emitted by long-running operations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -488,7 +537,7 @@ mod tests {
     fn dto_roundtrips_snake_case() {
         let q = OpenWorkspace::new("C:/game");
         let json = serde_json::to_string(&q).unwrap();
-        assert!(json.contains("\"contract_version\":3"));
+        assert!(json.contains("\"contract_version\":4"));
         let back: OpenWorkspace = serde_json::from_str(&json).unwrap();
         assert_eq!(q, back);
     }
@@ -515,6 +564,7 @@ mod tests {
                 updated_at: "2026-01-01T00:00:00Z".into(),
             },
             file: None,
+            note: None,
             incoming: Vec::new(),
             outgoing: Vec::new(),
             truncated: false,
@@ -527,8 +577,8 @@ mod tests {
         assert_eq!(detail, back);
 
         let q: ListFilesQuery =
-            serde_json::from_str("{\"contract_version\":3,\"workspace_id\":\"w1\"}").unwrap();
-        assert_eq!(q.version(), 3);
+            serde_json::from_str("{\"contract_version\":4,\"workspace_id\":\"w1\"}").unwrap();
+        assert_eq!(q.version(), 4);
     }
 
     #[test]
@@ -538,7 +588,7 @@ mod tests {
         assert!(s.auto_refresh, "auto-refresh is on by default");
         assert_eq!(s.version(), CONTRACT_VERSION);
         let json = serde_json::to_string(&s).unwrap();
-        assert!(json.contains("\"contract_version\":3"));
+        assert!(json.contains("\"contract_version\":4"));
         assert!(json.contains("\"ast_index\":false"));
         assert!(json.contains("\"auto_refresh\":true"));
         let back: AppSettings = serde_json::from_str(&json).unwrap();
@@ -548,14 +598,14 @@ mod tests {
     #[test]
     fn file_graph_dtos_roundtrip_snake_case() {
         let q: FileGraphQuery = serde_json::from_str(
-            "{\"contract_version\":3,\"file_id\":\"f1\",\"limit\":50}",
+            "{\"contract_version\":4,\"file_id\":\"f1\",\"limit\":50}",
         )
         .unwrap();
-        assert_eq!(q.version(), 3);
+        assert_eq!(q.version(), 4);
         assert_eq!(q.file_id, "f1");
         assert_eq!(q.limit, 50);
         let json = serde_json::to_string(&FileGraphQuery::new("f1")).unwrap();
-        assert!(json.contains("\"contract_version\":3"));
+        assert!(json.contains("\"contract_version\":4"));
         assert!(json.contains("\"file_id\":\"f1\""));
 
         let r = FileGraphResult { nodes: Vec::new(), edges: Vec::new(), truncated: true };

@@ -39,11 +39,18 @@ export function RightPanel({ selectedId, nodes, onSelect }: Props) {
   const [snippet, setSnippet] = useState<SourceSnippet | null>(null);
   const [snippetBusy, setSnippetBusy] = useState(false);
   const [snippetError, setSnippetError] = useState<string | null>(null);
+  // Notes (contract v4): editing state for the note of the selected node.
+  const [noteEditing, setNoteEditing] = useState(false);
+  const [noteDraft, setNoteDraft] = useState("");
+  const [noteBusy, setNoteBusy] = useState(false);
+  const [noteError, setNoteError] = useState<string | null>(null);
 
   // Fetch the full detail from the backend whenever the selection changes.
   useEffect(() => {
     setSnippet(null);
     setSnippetError(null);
+    setNoteEditing(false);
+    setNoteError(null);
     if (!selectedId) {
       setDetail(null);
       setError(null);
@@ -73,6 +80,47 @@ export function RightPanel({ selectedId, nodes, onSelect }: Props) {
       cancelled = true;
     };
   }, [selectedId]);
+
+  const startNoteEdit = () => {
+    setNoteDraft(detail?.note?.body ?? "");
+    setNoteError(null);
+    setNoteBusy(false);
+    setNoteEditing(true);
+  };
+
+  const saveNote = () => {
+    if (!selectedId) return;
+    const forId = selectedId;
+    setNoteBusy(true);
+    setNoteError(null);
+    invoke<import("../types/contract").NodeNote | null>("set_note", {
+      query: { contract_version: CONTRACT_VERSION, node_id: forId, body: noteDraft },
+    })
+      .then((note) => {
+        if (selectedId !== forId) return;
+        setDetail((d) => (d ? { ...d, note } : d));
+        setNoteEditing(false);
+      })
+      .catch((err: unknown) => setNoteError(err instanceof Error ? err.message : String(err)))
+      .finally(() => setNoteBusy(false));
+  };
+
+  const deleteNote = () => {
+    if (!selectedId) return;
+    const forId = selectedId;
+    setNoteBusy(true);
+    setNoteError(null);
+    invoke<boolean>("delete_note", {
+      query: { contract_version: CONTRACT_VERSION, node_id: forId },
+    })
+      .then(() => {
+        if (selectedId !== forId) return;
+        setDetail((d) => (d ? { ...d, note: null } : d));
+        setNoteEditing(false);
+      })
+      .catch((err: unknown) => setNoteError(err instanceof Error ? err.message : String(err)))
+      .finally(() => setNoteBusy(false));
+  };
 
   const showSource = () => {
     if (!selectedId) return;
@@ -195,6 +243,48 @@ export function RightPanel({ selectedId, nodes, onSelect }: Props) {
           <dt>{t("node.id")}</dt>
           <dd className="mono">{node.id}</dd>
         </dl>
+
+        <div className="sub-title">{t("node.note")}</div>
+        {noteEditing ? (
+          <div className="note-editor">
+            <textarea
+              className="note-textarea mono"
+              rows={5}
+              value={noteDraft}
+              autoFocus
+              aria-label={t("node.note")}
+              onChange={(e) => setNoteDraft(e.target.value)}
+            />
+            <div className="btn-row">
+              <button className="btn" onClick={saveNote} disabled={noteBusy}>
+                {t("node.noteSave")}
+              </button>
+              <button className="btn" onClick={() => setNoteEditing(false)} disabled={noteBusy}>
+                {t("node.noteCancel")}
+              </button>
+            </div>
+          </div>
+        ) : detail.note ? (
+          <div className="note-view">
+            <div className="note-body">{detail.note.body}</div>
+            <div className="note-meta mono">{t("node.noteUpdated", { when: detail.note.updated_at })}</div>
+            <div className="btn-row">
+              <button className="btn" onClick={startNoteEdit} disabled={noteBusy}>
+                {t("node.noteEdit")}
+              </button>
+              <button className="btn" onClick={deleteNote} disabled={noteBusy}>
+                {t("node.noteDelete")}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="btn-row">
+            <button className="btn" onClick={startNoteEdit} disabled={noteBusy}>
+              {t("node.noteAdd")}
+            </button>
+          </div>
+        )}
+        {noteError && <div className="error">{t("node.noteFailed", { msg: noteError })}</div>}
 
         <div className="sub-title">
           {t("node.incoming", { n: detail.incoming.length })}

@@ -9,8 +9,8 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{
-    AppSettings, EdgeDto, EdgeType, EvidenceDto, FactState, FileEntry, NodeDto, NodeKind, Origin,
-    SearchHit,
+    AppSettings, EdgeDto, EdgeType, EvidenceDto, FactState, FileEntry, NodeDto, NodeKind, NodeNote,
+    Origin, SearchHit,
     SourceRange, VerificationState,
 };
 use crate::error::CoreError;
@@ -18,9 +18,10 @@ use crate::error::CoreError;
 const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_unresolved_refs.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_settings.sql");
+const MIGRATION_0004: &str = include_str!("../migrations/0004_notes.sql");
 
 /// Latest schema version shipped with this build.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// Open (or create) the index database and apply pending migrations.
 pub fn open_db(path: impl AsRef<Path>) -> Result<Connection, CoreError> {
@@ -72,6 +73,7 @@ pub fn migrate(conn: &Connection) -> Result<u32, CoreError> {
         (1, "init", MIGRATION_0001),
         (2, "unresolved_refs", MIGRATION_0002),
         (3, "settings", MIGRATION_0003),
+        (4, "notes", MIGRATION_0004),
     ];
     for (version, name, sql) in migrations {
         if *version <= current {
@@ -142,6 +144,64 @@ pub fn set_settings(conn: &Connection, s: &AppSettings) -> Result<(), CoreError>
     put_setting_bool(conn, SETTING_AST_INDEX, s.ast_index)?;
     put_setting_bool(conn, SETTING_AUTO_REFRESH, s.auto_refresh)?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Node notes (contract v4, migration 0004)
+// ---------------------------------------------------------------------------
+
+/// Read the user note attached to a node (None when no note exists yet).
+pub fn get_note(conn: &Connection, node_id: &str) -> Result<Option<NodeNote>, CoreError> {
+    let mut stmt = conn
+        .prepare("SELECT node_id, body, created_at, updated_at FROM node_notes WHERE node_id = ?1")
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    let row = stmt
+        .query_map(params![node_id], |r| {
+            Ok(NodeNote {
+                node_id: r.get(0)?,
+                body: r.get(1)?,
+                created_at: r.get(2)?,
+                updated_at: r.get(3)?,
+            })
+        })
+        .map_err(|e| CoreError::Storage(e.to_string()))?
+        .next()
+        .transpose()
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    Ok(row)
+}
+
+/// Create or update the note of a node. An empty body removes the note
+/// (one note per node; blank note == no note). Returns the resulting note
+/// or None when the body was blank.
+pub fn set_note(conn: &Connection, node_id: &str, body: &str) -> Result<Option<NodeNote>, CoreError> {
+    // The node must exist (any lifecycle state) — guards against notes
+    // orphaned onto ids the UI invented.
+    let exists: i64 = conn
+        .query_row("SELECT COUNT(*) FROM nodes WHERE id = ?1", [node_id], |r| r.get(0))
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    if exists == 0 {
+        return Err(CoreError::NotFound(node_id.to_string()));
+    }
+    if body.trim().is_empty() {
+        delete_note(conn, node_id)?;
+        return Ok(None);
+    }
+    conn.execute(
+        "INSERT INTO node_notes (node_id, body, created_at, updated_at)
+         VALUES (?1, ?2, datetime('now'), datetime('now'))
+         ON CONFLICT(node_id) DO UPDATE SET
+            body = excluded.body,
+            updated_at = datetime('now')",
+        params![node_id, body],
+    )?;
+    get_note(conn, node_id)
+}
+
+/// Delete the note of a node (no error when absent). Returns true if removed.
+pub fn delete_note(conn: &Connection, node_id: &str) -> Result<bool, CoreError> {
+    let n = conn.execute("DELETE FROM node_notes WHERE node_id = ?1", [node_id])?;
+    Ok(n > 0)
 }
 
 pub fn schema_version(conn: &Connection) -> Result<u32, CoreError> {

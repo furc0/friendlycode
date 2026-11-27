@@ -5,8 +5,8 @@
 use rusqlite::Connection;
 
 use crate::contract::{
-    AppSettings, EditorTarget, IndexEvent, Neighborhood, NodeDetail, SearchHit, SourceSnippet,
-    WorkspaceInfo,
+    AppSettings, EditorTarget, IndexEvent, Neighborhood, NodeDetail, NodeNote, SearchHit,
+    SourceSnippet, WorkspaceInfo,
 };
 use crate::error::CoreError;
 use crate::ignore::IgnoreRules;
@@ -230,14 +230,39 @@ pub fn get_node_detail(
         }
     }
 
+    let note = storage::get_note(conn, node_id)?;
+
     Ok(NodeDetail {
         node,
         file,
+        note,
         incoming,
         outgoing,
         truncated: t_in || t_out,
         location,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Node notes (contract v4): user annotations attached to graph nodes.
+// Notes are user data — the indexer never touches them (migration 0004).
+// ---------------------------------------------------------------------------
+
+/// Read the note of one node (None when absent).
+pub fn get_node_note(conn: &Connection, node_id: &str) -> Result<Option<NodeNote>, CoreError> {
+    storage::get_note(conn, node_id)
+}
+
+/// Create/update the note of a node. A blank body deletes the note
+/// (one note per node; blank note == no note). Errors when the node
+/// does not exist. Returns the resulting note (None when it was removed).
+pub fn set_node_note(conn: &Connection, node_id: &str, body: &str) -> Result<Option<NodeNote>, CoreError> {
+    storage::set_note(conn, node_id, body)
+}
+
+/// Delete the note of a node (no error when absent). True when a note existed.
+pub fn delete_node_note(conn: &Connection, node_id: &str) -> Result<bool, CoreError> {
+    storage::delete_note(conn, node_id)
 }
 
 /// Max lines returned by get_source_snippet (UI panel bound).

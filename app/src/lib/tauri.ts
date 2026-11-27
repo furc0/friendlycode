@@ -20,8 +20,11 @@ import {
   type NodeDetailQuery,
   type NodeDto,
   type NodeKind,
+  type NodeNote,
+  type NodeNoteQuery,
   type SearchHit,
   type SearchQuery,
+  type SetNodeNote,
   type SourceSnippet,
   type SourceSnippetQuery,
   type WorkspaceInfo,
@@ -516,6 +519,7 @@ function mockGetNodeDetail(query: NodeDetailQuery): NodeDetail {
   return {
     node,
     file,
+    note: mockNotes.get(node.id) ?? null,
     incoming: inAll.slice(0, limit).map(withEvidence),
     outgoing: outAll.slice(0, limit).map(withEvidence),
     truncated: inAll.length > limit || outAll.length > limit,
@@ -632,6 +636,37 @@ function mockSetSettings(next: Partial<AppSettings>): AppSettings {
   return mockGetSettings();
 }
 
+// ---------------------------------------------------------------------------
+// Node notes (contract v4): in-memory store for mock mode
+// ---------------------------------------------------------------------------
+
+const mockNotes = new Map<string, NodeNote>();
+
+function mockSetNote(q: SetNodeNote): NodeNote | null {
+  if (!nodeById(q.node_id)) throw new Error(`mock mode: no node "${q.node_id}"`);
+  if (q.body.trim().length === 0) {
+    mockNotes.delete(q.node_id);
+    return null;
+  }
+  const prev = mockNotes.get(q.node_id);
+  const note: NodeNote = {
+    node_id: q.node_id,
+    body: q.body,
+    created_at: prev?.created_at ?? NOW,
+    updated_at: NOW,
+  };
+  mockNotes.set(q.node_id, note);
+  return note;
+}
+
+function mockGetNote(q: NodeNoteQuery): NodeNote | null {
+  return mockNotes.get(q.node_id) ?? null;
+}
+
+function mockDeleteNote(q: NodeNoteQuery): boolean {
+  return mockNotes.delete(q.node_id);
+}
+
 async function mockInvoke(
   cmd: string,
   args?: Record<string, unknown>,
@@ -703,6 +738,28 @@ async function mockInvoke(
         contract_version: CONTRACT_VERSION,
         file_id: typeof q?.file_id === "string" ? q.file_id : "",
         limit: typeof q?.limit === "number" ? q.limit : 100,
+      });
+    }
+    case "get_note": {
+      const q = (args?.query ?? args) as unknown as Partial<NodeNoteQuery>;
+      return mockGetNote({
+        contract_version: CONTRACT_VERSION,
+        node_id: typeof q?.node_id === "string" ? q.node_id : "",
+      });
+    }
+    case "set_note": {
+      const q = (args?.query ?? args) as unknown as Partial<SetNodeNote>;
+      return mockSetNote({
+        contract_version: CONTRACT_VERSION,
+        node_id: typeof q?.node_id === "string" ? q.node_id : "",
+        body: typeof q?.body === "string" ? q.body : "",
+      });
+    }
+    case "delete_note": {
+      const q = (args?.query ?? args) as unknown as Partial<NodeNoteQuery>;
+      return mockDeleteNote({
+        contract_version: CONTRACT_VERSION,
+        node_id: typeof q?.node_id === "string" ? q.node_id : "",
       });
     }
     case "get_settings":

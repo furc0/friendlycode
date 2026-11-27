@@ -1,11 +1,11 @@
-// Hand-maintained mirror of crates/fc-core/src/contract.rs — keep in sync. CONTRACT_VERSION = 3
+// Hand-maintained mirror of crates/fc-core/src/contract.rs — keep in sync. CONTRACT_VERSION = 4
 //
 // Rules (docs/architecture/data-model.md):
 // - Every DTO is `snake_case` on the wire and carries `contract_version`.
 // - Identity is a UUID string derived from a canonical key, never a path+line.
 // - Facts (source-derived) and assertions (semantic) keep separate status enums.
 
-export const CONTRACT_VERSION = 3;
+export const CONTRACT_VERSION = 4;
 
 /** Marker for DTOs that must embed the contract version. */
 export interface Versioned {
@@ -246,6 +246,8 @@ export interface NodeDetail {
   node: NodeDto;
   /** File the node is located in (None for workspace/module nodes). */
   file: FileEntry | null;
+  /** User note attached to the node (null when no note exists). */
+  note: NodeNote | null;
   /** Edges pointing at the node (callers, tests, …) with evidence. */
   incoming: EdgeDto[];
   /** Edges leaving the node (callees, contains, …) with evidence. */
@@ -261,6 +263,26 @@ export interface EditorTarget {
   /** Absolute path validated to stay inside the workspace root. */
   path: string;
   line: number;
+}
+
+/** User note attached to a graph node (contract v4, migration 0004).
+ *  One note per node; the body is plain text (Obsidian-style). */
+export interface NodeNote {
+  node_id: string;
+  body: string;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Read the note of one node. */
+export interface NodeNoteQuery extends Versioned {
+  node_id: string;
+}
+
+/** Create/update the note of one node. Blank body deletes the note. */
+export interface SetNodeNote extends Versioned {
+  node_id: string;
+  body: string;
 }
 
 /** Transient source view — raw code is NEVER stored in the database. */

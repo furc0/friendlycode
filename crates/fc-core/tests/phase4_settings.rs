@@ -306,7 +306,7 @@ fn settings_survive_reopen_of_same_db() {
     let db = tmp.path().join("fc.db");
     {
         let conn = storage::open_db(&db).unwrap();
-        assert_eq!(storage::schema_version(&conn).unwrap(), 3, "migration 0003 applied");
+        assert_eq!(storage::schema_version(&conn).unwrap(), 4, "migrations applied up to 0004");
         apply_settings(&conn, true, false);
     }
     let conn = storage::open_db(&db).unwrap();

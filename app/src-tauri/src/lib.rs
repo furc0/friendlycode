@@ -24,8 +24,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use fc_core::commands;
 use fc_core::contract::{
     AppSettings, ChildrenQuery, FileGraphQuery, FileGraphResult, IndexEvent, ListFilesQuery,
-    Neighborhood, NeighborhoodQuery, NodeDetail, NodeDetailQuery, NodeDto, OpenWorkspace, SearchHit,
-    SearchQuery, SourceSnippet, SourceSnippetQuery, WorkspaceInfo,
+    Neighborhood, NeighborhoodQuery, NodeDetail, NodeDetailQuery, NodeDto, NodeNote, NodeNoteQuery,
+    OpenWorkspace, SearchHit, SearchQuery, SetNodeNote, SourceSnippet, SourceSnippetQuery,
+    WorkspaceInfo,
 };
 use fc_core::{storage, CONTRACT_VERSION};
 
@@ -391,6 +392,38 @@ fn get_source_snippet(
 }
 
 // ---------------------------------------------------------------------------
+// Node notes (contract v4)
+// ---------------------------------------------------------------------------
+
+/// Read the user note of one node (`{ query: { node_id } }` -> note | null).
+#[tauri::command]
+fn get_note(query: NodeNoteQuery, state: State<'_, AppState>) -> Result<Option<NodeNote>, String> {
+    require_version("get_note", query.contract_version)?;
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    commands::get_node_note(conn, &query.node_id).map_err(|e| e.to_string())
+}
+
+/// Create/update the note of a node (`{ query: { node_id, body } }`).
+/// A blank body deletes the note. Returns the resulting note or null.
+#[tauri::command]
+fn set_note(query: SetNodeNote, state: State<'_, AppState>) -> Result<Option<NodeNote>, String> {
+    require_version("set_note", query.contract_version)?;
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    commands::set_node_note(conn, &query.node_id, &query.body).map_err(|e| e.to_string())
+}
+
+/// Delete the note of a node (`{ query: { node_id } }` -> bool).
+#[tauri::command]
+fn delete_note(query: NodeNoteQuery, state: State<'_, AppState>) -> Result<bool, String> {
+    require_version("delete_note", query.contract_version)?;
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    commands::delete_node_note(conn, &query.node_id).map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
 // Settings + auto-refresh file-watcher (contract v3)
 // ---------------------------------------------------------------------------
 
@@ -618,6 +651,9 @@ pub fn run() {
             get_node_detail,
             get_file_graph,
             get_source_snippet,
+            get_note,
+            set_note,
+            delete_note,
             get_settings,
             set_settings
         ])

@@ -591,6 +591,63 @@ body {
   overflow: hidden;
 }
 
+/* Node notes (contract v4) -------------------------------------------------- */
+
+.note-view {
+  margin-top: 4px;
+}
+
+.note-body {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 6px 8px;
+  border: 1px solid var(--panel-border);
+  border-left: 3px solid #d4a017;
+  border-radius: 4px;
+  background: rgba(212, 160, 23, 0.06);
+}
+
+.note-meta {
+  margin-top: 4px;
+  font-size: 10px;
+  color: var(--text-dim);
+}
+
+.note-editor {
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.note-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 80px;
+  padding: 6px 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--panel-border);
+  border-left: 3px solid #d4a017;
+  border-radius: 4px;
+}
+
+.note-textarea:focus {
+  outline: none;
+  border-color: #d4a017;
+}
+
+.btn-row {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
 .snippet-path {
   padding: 4px 8px;
   font-size: 10px;
