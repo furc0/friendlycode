@@ -73,13 +73,13 @@ for (const e of ['NodeKind', 'FactState', 'VerificationState', 'Origin', 'EdgeTy
 }
 
 // --- structs mirrored -------------------------------------------------------
-for (const s of ['SourceRange', 'EvidenceDto', 'NodeDto', 'EdgeDto', 'OpenWorkspace', 'SearchQuery', 'NeighborhoodQuery', 'ListFilesQuery', 'ChildrenQuery', 'NodeDetailQuery', 'SourceSnippetQuery', 'FileGraphQuery', 'FileEntry', 'NodeDetail', 'EditorTarget', 'SourceSnippet', 'WorkspaceInfo', 'SearchHit', 'Neighborhood', 'FileGraphResult', 'IndexEvent', 'AppSettings', 'NodeNote', 'NodeNoteQuery', 'SetNodeNote', 'StalenessReport']) {
+for (const s of ['SourceRange', 'EvidenceDto', 'NodeDto', 'EdgeDto', 'OpenWorkspace', 'SearchQuery', 'NeighborhoodQuery', 'ListFilesQuery', 'ChildrenQuery', 'NodeDetailQuery', 'SourceSnippetQuery', 'FileGraphQuery', 'FileEntry', 'NodeDetail', 'EditorTarget', 'SourceSnippet', 'WorkspaceInfo', 'SearchHit', 'Neighborhood', 'FileGraphResult', 'IndexEvent', 'AppSettings', 'NodeNote', 'NodeNoteQuery', 'SetNodeNote', 'StalenessReport', 'AgentThread', 'AgentMessage', 'AgentThreadDetail', 'ListAgentThreads', 'AgentThreadQuery', 'CreateAgentThread', 'PostAgentMessage', 'SetAgentThreadState']) {
   ok(rs.includes(`pub struct ${s}`) || rs.includes(`pub enum ${s}`), `rust ${s} missing`);
   ok(ts.includes(s), `ts mirror of ${s} missing`);
 }
 
 // --- snake_case fields on the wire -----------------------------------------
-for (const f of ['contract_version', 'qualified_name', 'workspace_id', 'file_id', 'parent_id', 'source_range', 'content_hash', 'extractor_version', 'lifecycle_state', 'created_at', 'updated_at', 'ast_index', 'auto_refresh']) {
+for (const f of ['contract_version', 'qualified_name', 'workspace_id', 'file_id', 'parent_id', 'source_range', 'content_hash', 'extractor_version', 'lifecycle_state', 'created_at', 'updated_at', 'ast_index', 'auto_refresh', 'author_kind', 'last_seen_at', 'thread_id']) {
   ok(ts.includes(f), `ts field ${f} missing (snake_case wire format)`);
 }
 
@@ -110,7 +110,7 @@ for (const comp of ['LeftPanel', 'CenterMap', 'RightPanel', 'BottomPanel']) {
 
 // --- tauri mock commands ----------------------------------------------------
 const bridge = read('src/lib/tauri.ts');
-for (const cmd of ['open_workspace', 'scan_workspace', 'search_nodes', 'get_neighborhood', 'list_files', 'list_children', 'get_node_detail', 'get_file_graph', 'get_source_snippet', 'get_note', 'set_note', 'delete_note', 'get_settings', 'set_settings', 'check_staleness']) {
+for (const cmd of ['open_workspace', 'scan_workspace', 'search_nodes', 'get_neighborhood', 'list_files', 'list_children', 'get_node_detail', 'get_file_graph', 'get_source_snippet', 'get_note', 'set_note', 'delete_note', 'get_settings', 'set_settings', 'check_staleness', 'list_agent_threads', 'get_agent_thread', 'create_agent_thread', 'post_agent_message', 'set_agent_thread_state', 'delete_agent_thread']) {
   ok(bridge.includes(cmd), `mock bridge missing command '${cmd}'`);
 }
 

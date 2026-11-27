@@ -538,6 +538,149 @@ impl Versioned for StalenessReport {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Agent talk (contract v5, migration 0006)
+// ---------------------------------------------------------------------------
+
+/// A conversation thread where project agents (and the human) ask each other
+/// questions about the codebase. Optionally anchored to the code node the
+/// question is about; the anchor is cleared (SET NULL) when the node leaves
+/// the index — the conversation itself is user data and survives re-indexing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentThread {
+    pub id: String,
+    pub workspace_id: String,
+    pub title: String,
+    /// Display name of the creator (agent or human).
+    pub author: String,
+    /// Optional code node the thread is about.
+    pub node_id: Option<String>,
+    /// `open` | `resolved`.
+    pub state: String,
+    /// Messages newer than the reader's `last_seen_at`.
+    pub unread: u32,
+    pub last_seen_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One message inside an agent thread (append-only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMessage {
+    pub id: String,
+    pub thread_id: String,
+    pub author: String,
+    /// `agent` | `human` — lets the UI style the human apart.
+    pub author_kind: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+/// A thread with its full transcript, oldest message first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentThreadDetail {
+    pub contract_version: u32,
+    pub thread: AgentThread,
+    pub messages: Vec<AgentMessage>,
+}
+
+/// List threads of a workspace (most recently active first).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListAgentThreads {
+    pub contract_version: u32,
+    pub workspace_id: String,
+}
+
+impl ListAgentThreads {
+    pub fn new(workspace_id: impl Into<String>) -> Self {
+        Self {
+            contract_version: CONTRACT_VERSION,
+            workspace_id: workspace_id.into(),
+        }
+    }
+}
+
+impl Versioned for ListAgentThreads {
+    fn version(&self) -> u32 {
+        self.contract_version
+    }
+}
+
+/// Open one thread (transcript + mark it seen).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentThreadQuery {
+    pub contract_version: u32,
+    pub thread_id: String,
+}
+
+impl AgentThreadQuery {
+    pub fn new(thread_id: impl Into<String>) -> Self {
+        Self {
+            contract_version: CONTRACT_VERSION,
+            thread_id: thread_id.into(),
+        }
+    }
+}
+
+impl Versioned for AgentThreadQuery {
+    fn version(&self) -> u32 {
+        self.contract_version
+    }
+}
+
+/// Create a thread with its first message. `node_id` optionally anchors the
+/// question to a code element; `author_kind` is `agent` (default) or `human`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateAgentThread {
+    pub contract_version: u32,
+    pub workspace_id: String,
+    pub title: String,
+    pub author: String,
+    #[serde(default)]
+    pub author_kind: Option<String>,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    /// Body of the opening message.
+    pub body: String,
+}
+
+impl Versioned for CreateAgentThread {
+    fn version(&self) -> u32 {
+        self.contract_version
+    }
+}
+
+/// Append a reply to a thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostAgentMessage {
+    pub contract_version: u32,
+    pub thread_id: String,
+    pub author: String,
+    #[serde(default)]
+    pub author_kind: Option<String>,
+    pub body: String,
+}
+
+impl Versioned for PostAgentMessage {
+    fn version(&self) -> u32 {
+        self.contract_version
+    }
+}
+
+/// Change a thread's state (`open` | `resolved`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAgentThreadState {
+    pub contract_version: u32,
+    pub thread_id: String,
+    pub state: String,
+}
+
+impl Versioned for SetAgentThreadState {
+    fn version(&self) -> u32 {
+        self.contract_version
+    }
+}
+
 /// Progress/cancellation events emitted by long-running operations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -578,7 +721,7 @@ mod tests {
     fn dto_roundtrips_snake_case() {
         let q = OpenWorkspace::new("C:/game");
         let json = serde_json::to_string(&q).unwrap();
-        assert!(json.contains("\"contract_version\":4"));
+        assert!(json.contains(&format!("\"contract_version\":{}", CONTRACT_VERSION)));
         let back: OpenWorkspace = serde_json::from_str(&json).unwrap();
         assert_eq!(q, back);
     }
@@ -629,7 +772,7 @@ mod tests {
         assert!(s.auto_refresh, "auto-refresh is on by default");
         assert_eq!(s.version(), CONTRACT_VERSION);
         let json = serde_json::to_string(&s).unwrap();
-        assert!(json.contains("\"contract_version\":4"));
+        assert!(json.contains(&format!("\"contract_version\":{}", CONTRACT_VERSION)));
         assert!(json.contains("\"ast_index\":false"));
         assert!(json.contains("\"auto_refresh\":true"));
         let back: AppSettings = serde_json::from_str(&json).unwrap();
@@ -646,7 +789,7 @@ mod tests {
         assert_eq!(q.file_id, "f1");
         assert_eq!(q.limit, 50);
         let json = serde_json::to_string(&FileGraphQuery::new("f1")).unwrap();
-        assert!(json.contains("\"contract_version\":4"));
+        assert!(json.contains("\"contract_version\":5"));
         assert!(json.contains("\"file_id\":\"f1\""));
 
         let r = FileGraphResult { nodes: Vec::new(), edges: Vec::new(), truncated: true };

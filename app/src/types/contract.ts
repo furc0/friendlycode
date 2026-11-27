@@ -1,11 +1,11 @@
-// Hand-maintained mirror of crates/fc-core/src/contract.rs — keep in sync. CONTRACT_VERSION = 4
+// Hand-maintained mirror of crates/fc-core/src/contract.rs — keep in sync. CONTRACT_VERSION = 5
 //
 // Rules (docs/architecture/data-model.md):
 // - Every DTO is `snake_case` on the wire and carries `contract_version`.
 // - Identity is a UUID string derived from a canonical key, never a path+line.
 // - Facts (source-derived) and assertions (semantic) keep separate status enums.
 
-export const CONTRACT_VERSION = 4;
+export const CONTRACT_VERSION = 5;
 
 /** Marker for DTOs that must embed the contract version. */
 export interface Versioned {
@@ -308,6 +308,85 @@ export interface NodeNoteQuery extends Versioned {
 export interface SetNodeNote extends Versioned {
   node_id: string;
   body: string;
+}
+
+// ---------------------------------------------------------------------------
+// Agent talk (contract v5, migration 0006)
+// ---------------------------------------------------------------------------
+
+/**
+ * A conversation thread where project agents (and the human) ask each other
+ * questions about the codebase. Optionally anchored to the code node the
+ * question is about; the anchor is cleared when the node leaves the index —
+ * the conversation itself is user data and survives re-indexing.
+ */
+export interface AgentThread {
+  id: string;
+  workspace_id: string;
+  title: string;
+  /** Display name of the creator (agent or human). */
+  author: string;
+  /** Optional code node the thread is about. */
+  node_id: string | null;
+  /** "open" | "resolved". */
+  state: string;
+  /** Messages newer than the reader's last_seen_at. */
+  unread: number;
+  last_seen_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** One message inside an agent thread (append-only). */
+export interface AgentMessage {
+  id: string;
+  thread_id: string;
+  author: string;
+  /** "agent" | "human" — lets the UI style the human apart. */
+  author_kind: string;
+  body: string;
+  created_at: string;
+}
+
+/** A thread with its full transcript, oldest message first. */
+export interface AgentThreadDetail extends Versioned {
+  thread: AgentThread;
+  messages: AgentMessage[];
+}
+
+/** List threads of a workspace (most recently active first). */
+export interface ListAgentThreads extends Versioned {
+  workspace_id: string;
+}
+
+/** Open one thread (transcript + mark it seen). */
+export interface AgentThreadQuery extends Versioned {
+  thread_id: string;
+}
+
+/** Create a thread with its first message. */
+export interface CreateAgentThread extends Versioned {
+  workspace_id: string;
+  title: string;
+  author: string;
+  author_kind?: string | null;
+  node_id?: string | null;
+  /** Body of the opening message. */
+  body: string;
+}
+
+/** Append a reply to a thread. */
+export interface PostAgentMessage extends Versioned {
+  thread_id: string;
+  author: string;
+  author_kind?: string | null;
+  body: string;
+}
+
+/** Change a thread's state ("open" | "resolved"). */
+export interface SetAgentThreadState extends Versioned {
+  thread_id: string;
+  state: string;
 }
 
 /** Transient source view — raw code is NEVER stored in the database. */

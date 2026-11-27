@@ -33,6 +33,7 @@ import { LeftPanel } from "./components/LeftPanel";
 import { CenterMap } from "./components/CenterMap";
 import { RightPanel } from "./components/RightPanel";
 import { BottomPanel, type TimedEvent } from "./components/BottomPanel";
+import { AgentTalk, useTalkUnread } from "./components/AgentTalk";
 
 const WORKSPACE_PATH = "C:/mock/game";
 
@@ -80,6 +81,13 @@ export default function App() {
   // "index is outdated" banner with a one-click re-index action.
   const [staleness, setStaleness] = useState<StalenessReport | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
+  // Agent talk (contract v5): dialog where project agents ask each other.
+  const [talkOpen, setTalkOpen] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("talk") === "1",
+  );
+  const talkUnread = useTalkUnread(workspace?.workspace_id ?? null);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   // Files related to the selected symbol (its file + incoming/outgoing
   // endpoints' files) — drives the highlight/branch expansion in LeftPanel.
@@ -716,6 +724,19 @@ export default function App() {
           )}
           <button
             className="btn"
+            onClick={() => setTalkOpen(true)}
+            title={t("talk.btnTitle")}
+            data-testid="talk-open"
+          >
+            {t("talk.btn")}
+            {talkUnread > 0 && (
+              <span className="talk-badge" data-testid="talk-badge">
+                {talkUnread}
+              </span>
+            )}
+          </button>
+          <button
+            className="btn"
             onClick={() => setHelpOpen((v) => !v)}
             title={t("header.helpTitle")}
             aria-pressed={helpOpen}
@@ -856,6 +877,20 @@ export default function App() {
       {neighborhoodError && (
         <div className="error app-error">{t("err.neighborhood", { msg: neighborhoodError })}</div>
       )}
+      <AgentTalk
+        open={talkOpen}
+        onClose={() => setTalkOpen(false)}
+        workspaceId={workspace?.workspace_id ?? null}
+        initialThreadId={
+          typeof window !== "undefined"
+            ? new URLSearchParams(window.location.search).get("thread")
+            : null
+        }
+        anchorNodeId={selectedId}
+        anchorNodeName={
+          selectedId ? nodes.find((n) => n.id === selectedId)?.qualified_name ?? null : null
+        }
+      />
       {helpOpen && (
         <div
           className="help-overlay"

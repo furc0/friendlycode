@@ -5,8 +5,8 @@
 use rusqlite::Connection;
 
 use crate::contract::{
-    AppSettings, EditorTarget, IndexEvent, Neighborhood, NodeDetail, NodeNote, SearchHit,
-    SourceSnippet, WorkspaceInfo,
+    AgentMessage, AgentThread, AppSettings, EditorTarget, IndexEvent, Neighborhood, NodeDetail,
+    NodeNote, SearchHit, SourceSnippet, WorkspaceInfo,
 };
 use crate::error::CoreError;
 use crate::ignore::IgnoreRules;
@@ -275,6 +275,120 @@ pub fn set_node_note(conn: &Connection, node_id: &str, body: &str) -> Result<Opt
 /// Delete the note of a node (no error when absent). True when a note existed.
 pub fn delete_node_note(conn: &Connection, node_id: &str) -> Result<bool, CoreError> {
     storage::delete_note(conn, node_id)
+}
+
+// ---------------------------------------------------------------------------
+// Agent talk (contract v5): threads where project agents and the human ask
+// each other questions about the codebase (migration 0006). Conversations are
+// user data — the indexer never touches them.
+// ---------------------------------------------------------------------------
+
+fn clean_author(author: &str) -> Result<String, CoreError> {
+    let a = author.trim();
+    if a.is_empty() {
+        return Err(CoreError::Parse("author must not be empty".into()));
+    }
+    if a.chars().count() > 64 {
+        return Err(CoreError::Parse("author too long (max 64 chars)".into()));
+    }
+    Ok(a.to_string())
+}
+
+fn clean_body(body: &str) -> Result<String, CoreError> {
+    let b = body.trim();
+    if b.is_empty() {
+        return Err(CoreError::Parse("message body must not be empty".into()));
+    }
+    if b.chars().count() > 20_000 {
+        return Err(CoreError::Parse("message body too long (max 20000 chars)".into()));
+    }
+    Ok(b.to_string())
+}
+
+fn norm_kind(kind: Option<&str>) -> Result<String, CoreError> {
+    match kind.unwrap_or("agent").trim() {
+        "" | "agent" => Ok("agent".into()),
+        "human" => Ok("human".into()),
+        other => Err(CoreError::Parse(format!("unknown author_kind: {other}"))),
+    }
+}
+
+/// List the threads of a workspace (most recently active first).
+pub fn list_agent_threads(
+    conn: &Connection,
+    workspace_id: &str,
+) -> Result<Vec<AgentThread>, CoreError> {
+    storage::list_threads(conn, workspace_id)
+}
+
+/// Open a thread: full transcript + mark it seen (unread badge resets).
+pub fn get_agent_thread(
+    conn: &Connection,
+    thread_id: &str,
+) -> Result<Option<(AgentThread, Vec<AgentMessage>)>, CoreError> {
+    let result = storage::get_thread(conn, thread_id)?;
+    if result.is_some() {
+        storage::mark_thread_seen(conn, thread_id)?;
+    }
+    Ok(result)
+}
+
+/// Create a thread with its opening message. `node_id` optionally anchors the
+/// question to a code element (must exist). Blank title/body are rejected.
+#[allow(clippy::too_many_arguments)]
+pub fn create_agent_thread(
+    conn: &Connection,
+    workspace_id: &str,
+    title: &str,
+    author: &str,
+    author_kind: Option<&str>,
+    node_id: Option<&str>,
+    body: &str,
+) -> Result<AgentThread, CoreError> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(CoreError::Parse("thread title must not be empty".into()));
+    }
+    if title.chars().count() > 200 {
+        return Err(CoreError::Parse("thread title too long (max 200 chars)".into()));
+    }
+    let author = clean_author(author)?;
+    let kind = norm_kind(author_kind)?;
+    let body = clean_body(body)?;
+    storage::create_thread(conn, workspace_id, title, &author, &kind, node_id, &body)
+}
+
+/// Append a reply to a thread. Blank body is rejected.
+pub fn post_agent_message(
+    conn: &Connection,
+    thread_id: &str,
+    author: &str,
+    author_kind: Option<&str>,
+    body: &str,
+) -> Result<AgentMessage, CoreError> {
+    let author = clean_author(author)?;
+    let kind = norm_kind(author_kind)?;
+    let body = clean_body(body)?;
+    storage::post_message(conn, thread_id, &author, &kind, &body)
+}
+
+/// Mark a thread seen without opening it (e.g. after reading via sync).
+pub fn mark_agent_thread_seen(conn: &Connection, thread_id: &str) -> Result<bool, CoreError> {
+    storage::mark_thread_seen(conn, thread_id)
+}
+
+/// Resolve or reopen a thread (`open` | `resolved`).
+pub fn set_agent_thread_state(
+    conn: &Connection,
+    thread_id: &str,
+    state: &str,
+) -> Result<AgentThread, CoreError> {
+    storage::set_thread_state(conn, thread_id, state)
+}
+
+/// Delete a thread with its transcript. True when it existed.
+pub fn delete_agent_thread(conn: &Connection, thread_id: &str) -> Result<bool, CoreError> {
+    storage::delete_thread(conn, thread_id)
 }
 
 /// Max lines returned by get_source_snippet (UI panel bound).

@@ -9,7 +9,8 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{
-    AppSettings, EdgeDto, EdgeType, EvidenceDto, FactState, FileEntry, NodeDto, NodeKind, NodeNote,
+    AgentMessage, AgentThread, AppSettings, EdgeDto, EdgeType, EvidenceDto, FactState, FileEntry,
+    NodeDto, NodeKind, NodeNote,
     Origin, SearchHit,
     SourceRange, VerificationState,
 };
@@ -20,9 +21,10 @@ const MIGRATION_0002: &str = include_str!("../migrations/0002_unresolved_refs.sq
 const MIGRATION_0003: &str = include_str!("../migrations/0003_settings.sql");
 const MIGRATION_0004: &str = include_str!("../migrations/0004_notes.sql");
 const MIGRATION_0005: &str = include_str!("../migrations/0005_file_mtime.sql");
+const MIGRATION_0006: &str = include_str!("../migrations/0006_agent_talk.sql");
 
 /// Latest schema version shipped with this build.
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// Open (or create) the index database and apply pending migrations.
 pub fn open_db(path: impl AsRef<Path>) -> Result<Connection, CoreError> {
@@ -76,6 +78,7 @@ pub fn migrate(conn: &Connection) -> Result<u32, CoreError> {
         (3, "settings", MIGRATION_0003),
         (4, "notes", MIGRATION_0004),
         (5, "file_mtime", MIGRATION_0005),
+        (6, "agent_talk", MIGRATION_0006),
     ];
     for (version, name, sql) in migrations {
         if *version <= current {
@@ -205,6 +208,256 @@ pub fn delete_note(conn: &Connection, node_id: &str) -> Result<bool, CoreError> 
     let n = conn.execute("DELETE FROM node_notes WHERE node_id = ?1", [node_id])?;
     Ok(n > 0)
 }
+
+// ---------------------------------------------------------------------------
+// Agent talk (contract v5, migration 0006)
+// ---------------------------------------------------------------------------
+
+fn map_thread(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentThread> {
+    Ok(AgentThread {
+        id: r.get(0)?,
+        workspace_id: r.get(1)?,
+        title: r.get(2)?,
+        author: r.get(3)?,
+        node_id: r.get(4)?,
+        state: r.get(5)?,
+        unread: r.get(6)?,
+        last_seen_at: r.get(7)?,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
+    })
+}
+
+/// Columns of a thread SELECT; `?U` is the unread watermark (a bound param or
+/// the column `t.last_seen_at`). Unread = messages newer than the watermark.
+const THREAD_COLS: &str = "t.id, t.workspace_id, t.title, t.author, t.node_id, t.state, \
+     (SELECT COUNT(*) FROM agent_messages m WHERE m.thread_id = t.id \
+       AND (?U IS NULL OR m.created_at > ?U)), \
+     t.last_seen_at, t.created_at, t.updated_at";
+
+/// List threads of a workspace, most recently active first, each with the
+/// number of messages newer than the reader's `last_seen_at`.
+pub fn list_threads(conn: &Connection, workspace_id: &str) -> Result<Vec<AgentThread>, CoreError> {
+    let sql = format!(
+        "SELECT {} FROM agent_threads t WHERE t.workspace_id = ?1 \
+         ORDER BY t.updated_at DESC",
+        THREAD_COLS.replace("?U", "t.last_seen_at")
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map(params![workspace_id], map_thread)
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| CoreError::Storage(e.to_string()))
+}
+
+fn thread_row(conn: &Connection, thread_id: &str) -> Result<Option<AgentThread>, CoreError> {
+    // Unread is computed against the thread's CURRENT last_seen (before any
+    // mark-seen refresh), so opening a thread can report what was new.
+    let sql = format!(
+        "SELECT {} FROM agent_threads t WHERE t.id = ?1",
+        THREAD_COLS.replace("?U", "t.last_seen_at")
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    let row = stmt
+        .query_map(params![thread_id], map_thread)
+        .map_err(|e| CoreError::Storage(e.to_string()))?
+        .next()
+        .transpose()
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    Ok(row)
+}
+
+/// Messages of a thread, oldest first.
+pub fn thread_messages(
+    conn: &Connection,
+    thread_id: &str,
+) -> Result<Vec<AgentMessage>, CoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, thread_id, author, author_kind, body, created_at
+             FROM agent_messages WHERE thread_id = ?1
+             ORDER BY created_at ASC, rowid ASC",
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map(params![thread_id], |r| {
+            Ok(AgentMessage {
+                id: r.get(0)?,
+                thread_id: r.get(1)?,
+                author: r.get(2)?,
+                author_kind: r.get(3)?,
+                body: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        })
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| CoreError::Storage(e.to_string()))
+}
+
+fn map_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentMessage> {
+    Ok(AgentMessage {
+        id: r.get(0)?,
+        thread_id: r.get(1)?,
+        author: r.get(2)?,
+        author_kind: r.get(3)?,
+        body: r.get(4)?,
+        created_at: r.get(5)?,
+    })
+}
+
+/// Create a thread with its opening message (single transaction).
+/// Validates: workspace exists; when `node_id` is given, the node exists.
+pub fn create_thread(
+    conn: &Connection,
+    workspace_id: &str,
+    title: &str,
+    author: &str,
+    author_kind: &str,
+    node_id: Option<&str>,
+    body: &str,
+) -> Result<AgentThread, CoreError> {
+    let ws: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workspaces WHERE id = ?1",
+            [workspace_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    if ws == 0 {
+        return Err(CoreError::NotFound(workspace_id.to_string()));
+    }
+    if let Some(nid) = node_id {
+        let exists: i64 = conn
+            .query_row("SELECT COUNT(*) FROM nodes WHERE id = ?1", [nid], |r| r.get(0))
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if exists == 0 {
+            return Err(CoreError::NotFound(nid.to_string()));
+        }
+    }
+    let thread_id = uuid::Uuid::new_v4().to_string();
+    let msg_id = uuid::Uuid::new_v4().to_string();
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    tx.execute(
+        "INSERT INTO agent_threads (id, workspace_id, title, author, node_id, state)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'open')",
+        params![thread_id, workspace_id, title, author, node_id],
+    )
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    tx.execute(
+        "INSERT INTO agent_messages (id, thread_id, author, author_kind, body)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![msg_id, thread_id, author, author_kind, body],
+    )
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
+    thread_row(conn, &thread_id)?
+        .ok_or_else(|| CoreError::Internal("thread vanished after insert".into()))
+}
+
+/// Append a reply to a thread; bumps `updated_at` so the list re-sorts.
+pub fn post_message(
+    conn: &Connection,
+    thread_id: &str,
+    author: &str,
+    author_kind: &str,
+    body: &str,
+) -> Result<AgentMessage, CoreError> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM agent_threads WHERE id = ?1",
+            [thread_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    if exists == 0 {
+        return Err(CoreError::NotFound(thread_id.to_string()));
+    }
+    let msg_id = uuid::Uuid::new_v4().to_string();
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    tx.execute(
+        "INSERT INTO agent_messages (id, thread_id, author, author_kind, body)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![msg_id, thread_id, author, author_kind, body],
+    )
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    tx.execute(
+        "UPDATE agent_threads SET updated_at = datetime('now') WHERE id = ?1",
+        [thread_id],
+    )
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
+    conn.query_row(
+        "SELECT id, thread_id, author, author_kind, body, created_at
+         FROM agent_messages WHERE id = ?1",
+        [msg_id.as_str()],
+        map_message_row,
+    )
+    .map_err(|e| CoreError::Storage(e.to_string()))
+}
+
+/// Read a thread with its transcript (unread computed against last_seen).
+pub fn get_thread(
+    conn: &Connection,
+    thread_id: &str,
+) -> Result<Option<(AgentThread, Vec<AgentMessage>)>, CoreError> {
+    let Some(thread) = thread_row(conn, thread_id)? else {
+        return Ok(None);
+    };
+    let messages = thread_messages(conn, thread_id)?;
+    Ok(Some((thread, messages)))
+}
+
+/// Mark a thread as seen by the local reader (clears the unread badge).
+pub fn mark_thread_seen(conn: &Connection, thread_id: &str) -> Result<bool, CoreError> {
+    let n = conn
+        .execute(
+            "UPDATE agent_threads SET last_seen_at = datetime('now') WHERE id = ?1",
+            [thread_id],
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    Ok(n > 0)
+}
+
+/// Set the thread state (`open` | `resolved`). Returns the updated thread.
+pub fn set_thread_state(
+    conn: &Connection,
+    thread_id: &str,
+    state: &str,
+) -> Result<AgentThread, CoreError> {
+    if state != "open" && state != "resolved" {
+        return Err(CoreError::Parse(format!("unknown thread state: {state}")));
+    }
+    let n = conn
+        .execute(
+            "UPDATE agent_threads SET state = ?2, updated_at = datetime('now') WHERE id = ?1",
+            params![thread_id, state],
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    if n == 0 {
+        return Err(CoreError::NotFound(thread_id.to_string()));
+    }
+    thread_row(conn, thread_id)?
+        .ok_or_else(|| CoreError::Internal("thread vanished after update".into()))
+}
+
+/// Delete a thread with its messages (cascade). True when it existed.
+pub fn delete_thread(conn: &Connection, thread_id: &str) -> Result<bool, CoreError> {
+    let n = conn
+        .execute("DELETE FROM agent_threads WHERE id = ?1", [thread_id])
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    Ok(n > 0)
+}
+
 
 pub fn schema_version(conn: &Connection) -> Result<u32, CoreError> {
     conn.query_row(

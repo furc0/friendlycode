@@ -5,8 +5,13 @@
 
 import {
   CONTRACT_VERSION,
+  type AgentMessage,
+  type AgentThread,
+  type AgentThreadDetail,
+  type AgentThreadQuery,
   type AppSettings,
   type ChildrenQuery,
+  type CreateAgentThread,
   type EdgeDto,
   type EdgeType,
   type EvidenceDto,
@@ -22,8 +27,10 @@ import {
   type NodeKind,
   type NodeNote,
   type NodeNoteQuery,
+  type PostAgentMessage,
   type SearchHit,
   type SearchQuery,
+  type SetAgentThreadState,
   type SetNodeNote,
   type SourceSnippet,
   type SourceSnippetQuery,
@@ -667,6 +674,178 @@ function mockDeleteNote(q: NodeNoteQuery): boolean {
   return mockNotes.delete(q.node_id);
 }
 
+// ---------------------------------------------------------------------------
+// Agent talk (contract v5): in-memory threads for mock mode
+// ---------------------------------------------------------------------------
+
+interface MockThread {
+  thread: AgentThread;
+  messages: AgentMessage[];
+}
+
+let mockSeq = 0;
+const mockNextId = (p: string) => `${p}-mock-${++mockSeq}`;
+const mockNow = () => new Date().toISOString();
+
+const mockThreads: MockThread[] = [
+  {
+    thread: {
+      id: "th-mock-1",
+      workspace_id: WORKSPACE_ID,
+      title: "Who calls Player.takeDamage?",
+      author: "IndexerBot",
+      node_id: null,
+      state: "open",
+      unread: 1,
+      last_seen_at: null,
+      created_at: NOW,
+      updated_at: NOW,
+    },
+    messages: [
+      {
+        id: "msg-mock-1",
+        thread_id: "th-mock-1",
+        author: "IndexerBot",
+        author_kind: "agent",
+        body: "I found 3 call sites of Player.takeDamage: combat_system, traps, boss_ai. Which of them are covered by tests?",
+        created_at: NOW,
+      },
+      {
+        id: "msg-mock-2",
+        thread_id: "th-mock-1",
+        author: "TestRunner",
+        author_kind: "agent",
+        body: "test_player.ts covers combat_system path only. traps and boss_ai have no assertions — changing the damage formula there is risky.",
+        created_at: NOW,
+      },
+    ],
+  },
+  {
+    thread: {
+      id: "th-mock-2",
+      workspace_id: WORKSPACE_ID,
+      title: "Is audio/fade_out safe to rename?",
+      author: "RefactorBot",
+      node_id: null,
+      state: "resolved",
+      unread: 0,
+      last_seen_at: NOW,
+      created_at: NOW,
+      updated_at: NOW,
+    },
+    messages: [
+      {
+        id: "msg-mock-3",
+        thread_id: "th-mock-2",
+        author: "RefactorBot",
+        author_kind: "agent",
+        body: "Renaming fade_out -> fade_to_black: any dynamic callers (string dispatch) I cannot see in the graph?",
+        created_at: NOW,
+      },
+      {
+        id: "msg-mock-4",
+        thread_id: "th-mock-2",
+        author: "Human",
+        author_kind: "human",
+        body: "No dynamic dispatch for audio in this project. Safe to rename.",
+        created_at: NOW,
+      },
+    ],
+  },
+];
+
+function mockListAgentThreads(): AgentThread[] {
+  return mockThreads
+    .map((t) => ({ ...t.thread }))
+    .sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1));
+}
+
+function mockGetAgentThread(q: AgentThreadQuery): AgentThreadDetail | null {
+  const t = mockThreads.find((x) => x.thread.id === q.thread_id);
+  if (!t) return null;
+  const detail: AgentThreadDetail = {
+    contract_version: CONTRACT_VERSION,
+    thread: { ...t.thread, unread: 0 },
+    messages: [...t.messages],
+  };
+  t.thread.unread = 0;
+  t.thread.last_seen_at = mockNow();
+  return detail;
+}
+
+function mockCreateAgentThread(q: CreateAgentThread): AgentThread {
+  const title = (q.title ?? "").trim();
+  const author = (q.author ?? "").trim();
+  const body = (q.body ?? "").trim();
+  if (!title || !author || !body) throw new Error("mock: title/author/body required");
+  const kind = q.author_kind === "human" ? "human" : "agent";
+  const id = mockNextId("th");
+  const now = mockNow();
+  const thread: AgentThread = {
+    id,
+    workspace_id: q.workspace_id || WORKSPACE_ID,
+    title,
+    author,
+    node_id: q.node_id ?? null,
+    state: "open",
+    unread: 1,
+    last_seen_at: null,
+    created_at: now,
+    updated_at: now,
+  };
+  mockThreads.push({
+    thread,
+    messages: [
+      {
+        id: mockNextId("msg"),
+        thread_id: id,
+        author,
+        author_kind: kind,
+        body,
+        created_at: now,
+      },
+    ],
+  });
+  return { ...thread };
+}
+
+function mockPostAgentMessage(q: PostAgentMessage): AgentMessage {
+  const t = mockThreads.find((x) => x.thread.id === q.thread_id);
+  const author = (q.author ?? "").trim();
+  const body = (q.body ?? "").trim();
+  if (!t) throw new Error(`mock: no thread "${q.thread_id}"`);
+  if (!author || !body) throw new Error("mock: author/body required");
+  const kind = q.author_kind === "human" ? "human" : "agent";
+  const msg: AgentMessage = {
+    id: mockNextId("msg"),
+    thread_id: t.thread.id,
+    author,
+    author_kind: kind,
+    body,
+    created_at: mockNow(),
+  };
+  t.messages.push(msg);
+  t.thread.updated_at = msg.created_at;
+  return msg;
+}
+
+function mockSetAgentThreadState(q: SetAgentThreadState): AgentThread {
+  const t = mockThreads.find((x) => x.thread.id === q.thread_id);
+  if (!t) throw new Error(`mock: no thread "${q.thread_id}"`);
+  if (q.state !== "open" && q.state !== "resolved")
+    throw new Error(`mock: bad state "${q.state}"`);
+  t.thread.state = q.state;
+  t.thread.updated_at = mockNow();
+  return { ...t.thread };
+}
+
+function mockDeleteAgentThread(q: AgentThreadQuery): boolean {
+  const i = mockThreads.findIndex((x) => x.thread.id === q.thread_id);
+  if (i < 0) return false;
+  mockThreads.splice(i, 1);
+  return true;
+}
+
 async function mockInvoke(
   cmd: string,
   args?: Record<string, unknown>,
@@ -786,6 +965,52 @@ async function mockInvoke(
         indexed_total: MOCK_NODES.filter((n) => n.kind === "file").length,
         duration_ms: 1,
       };
+    case "list_agent_threads":
+      return mockListAgentThreads();
+    case "get_agent_thread": {
+      const q = (args?.query ?? args) as unknown as Partial<AgentThreadQuery>;
+      return mockGetAgentThread({
+        contract_version: CONTRACT_VERSION,
+        thread_id: typeof q?.thread_id === "string" ? q.thread_id : "",
+      });
+    }
+    case "create_agent_thread": {
+      const q = (args?.query ?? args) as unknown as Partial<CreateAgentThread>;
+      return mockCreateAgentThread({
+        contract_version: CONTRACT_VERSION,
+        workspace_id: typeof q?.workspace_id === "string" ? q.workspace_id : WORKSPACE_ID,
+        title: typeof q?.title === "string" ? q.title : "",
+        author: typeof q?.author === "string" ? q.author : "",
+        author_kind: typeof q?.author_kind === "string" ? q.author_kind : null,
+        node_id: typeof q?.node_id === "string" ? q.node_id : null,
+        body: typeof q?.body === "string" ? q.body : "",
+      });
+    }
+    case "post_agent_message": {
+      const q = (args?.query ?? args) as unknown as Partial<PostAgentMessage>;
+      return mockPostAgentMessage({
+        contract_version: CONTRACT_VERSION,
+        thread_id: typeof q?.thread_id === "string" ? q.thread_id : "",
+        author: typeof q?.author === "string" ? q.author : "",
+        author_kind: typeof q?.author_kind === "string" ? q.author_kind : null,
+        body: typeof q?.body === "string" ? q.body : "",
+      });
+    }
+    case "set_agent_thread_state": {
+      const q = (args?.query ?? args) as unknown as Partial<SetAgentThreadState>;
+      return mockSetAgentThreadState({
+        contract_version: CONTRACT_VERSION,
+        thread_id: typeof q?.thread_id === "string" ? q.thread_id : "",
+        state: typeof q?.state === "string" ? q.state : "",
+      });
+    }
+    case "delete_agent_thread": {
+      const q = (args?.query ?? args) as unknown as Partial<AgentThreadQuery>;
+      return mockDeleteAgentThread({
+        contract_version: CONTRACT_VERSION,
+        thread_id: typeof q?.thread_id === "string" ? q.thread_id : "",
+      });
+    }
     default:
       throw new Error(`mock mode: unknown command "${cmd}"`);
   }

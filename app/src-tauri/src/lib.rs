@@ -23,10 +23,12 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use fc_core::commands;
 use fc_core::contract::{
-    AppSettings, ChildrenQuery, FileGraphQuery, FileGraphResult, IndexEvent, ListFilesQuery,
-    Neighborhood, NeighborhoodQuery, NodeDetail, NodeDetailQuery, NodeDto, NodeNote, NodeNoteQuery,
-    OpenWorkspace, SearchHit, SearchQuery, SetNodeNote, SourceSnippet, SourceSnippetQuery,
-    StalenessReport, WorkspaceInfo,
+    AgentMessage, AgentThread, AgentThreadDetail, AgentThreadQuery, AppSettings,
+    ChildrenQuery, CreateAgentThread, FileGraphQuery, FileGraphResult, IndexEvent,
+    ListAgentThreads, ListFilesQuery, Neighborhood, NeighborhoodQuery, NodeDetail,
+    NodeDetailQuery, NodeDto, NodeNote, NodeNoteQuery, OpenWorkspace, PostAgentMessage,
+    SearchHit, SearchQuery, SetAgentThreadState, SetNodeNote, SourceSnippet,
+    SourceSnippetQuery, StalenessReport, WorkspaceInfo,
 };
 use fc_core::{storage, CONTRACT_VERSION};
 
@@ -434,6 +436,104 @@ fn delete_note(query: NodeNoteQuery, state: State<'_, AppState>) -> Result<bool,
 }
 
 // ---------------------------------------------------------------------------
+// Agent talk (contract v5)
+// ---------------------------------------------------------------------------
+
+/// List the workspace's agent threads, most recently active first.
+#[tauri::command]
+fn list_agent_threads(
+    query: ListAgentThreads,
+    state: State<'_, AppState>,
+) -> Result<Vec<AgentThread>, String> {
+    require_version("list_agent_threads", query.contract_version)?;
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    commands::list_agent_threads(conn, &query.workspace_id).map_err(|e| e.to_string())
+}
+
+/// Open one thread: transcript + mark seen (`{ query: { thread_id } }`).
+#[tauri::command]
+fn get_agent_thread(
+    query: AgentThreadQuery,
+    state: State<'_, AppState>,
+) -> Result<Option<AgentThreadDetail>, String> {
+    require_version("get_agent_thread", query.contract_version)?;
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    let result = commands::get_agent_thread(conn, &query.thread_id).map_err(|e| e.to_string())?;
+    Ok(result.map(|(thread, messages)| AgentThreadDetail {
+        contract_version: CONTRACT_VERSION,
+        thread,
+        messages,
+    }))
+}
+
+/// Create a thread with its opening message (optionally anchored to a node).
+#[tauri::command]
+fn create_agent_thread(
+    query: CreateAgentThread,
+    state: State<'_, AppState>,
+) -> Result<AgentThread, String> {
+    require_version("create_agent_thread", query.contract_version)?;
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    commands::create_agent_thread(
+        conn,
+        &query.workspace_id,
+        &query.title,
+        &query.author,
+        query.author_kind.as_deref(),
+        query.node_id.as_deref(),
+        &query.body,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Append a reply to a thread.
+#[tauri::command]
+fn post_agent_message(
+    query: PostAgentMessage,
+    state: State<'_, AppState>,
+) -> Result<AgentMessage, String> {
+    require_version("post_agent_message", query.contract_version)?;
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    commands::post_agent_message(
+        conn,
+        &query.thread_id,
+        &query.author,
+        query.author_kind.as_deref(),
+        &query.body,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Resolve or reopen a thread (`open` | `resolved`).
+#[tauri::command]
+fn set_agent_thread_state(
+    query: SetAgentThreadState,
+    state: State<'_, AppState>,
+) -> Result<AgentThread, String> {
+    require_version("set_agent_thread_state", query.contract_version)?;
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    commands::set_agent_thread_state(conn, &query.thread_id, &query.state)
+        .map_err(|e| e.to_string())
+}
+
+/// Delete a thread with its transcript.
+#[tauri::command]
+fn delete_agent_thread(
+    query: AgentThreadQuery,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    require_version("delete_agent_thread", query.contract_version)?;
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    commands::delete_agent_thread(conn, &query.thread_id).map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
 // Settings + auto-refresh file-watcher (contract v3)
 // ---------------------------------------------------------------------------
 
@@ -665,6 +765,12 @@ pub fn run() {
             get_note,
             set_note,
             delete_note,
+            list_agent_threads,
+            get_agent_thread,
+            create_agent_thread,
+            post_agent_message,
+            set_agent_thread_state,
+            delete_agent_thread,
             get_settings,
             set_settings
         ])
