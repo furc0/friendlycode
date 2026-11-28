@@ -27,7 +27,7 @@ fn conn() -> rusqlite::Connection {
 #[test]
 fn heartbeat_registers_online_agent() {
     let conn = conn();
-    let p = commands::agent_hello(&conn, WS, "IndexerBot", Some("indexer"), None).unwrap();
+    let p = commands::agent_hello(&conn, WS, "IndexerBot", Some("indexer"), None, None, None, None).unwrap();
     assert_eq!(p.agent, "IndexerBot");
     assert_eq!(p.role.as_deref(), Some("indexer"));
     assert_eq!(p.status, "idle");
@@ -35,7 +35,7 @@ fn heartbeat_registers_online_agent() {
     assert!(p.claims.is_empty());
 
     // Second heartbeat with a new status refreshes, not duplicates.
-    let p2 = commands::agent_hello(&conn, WS, "IndexerBot", None, Some("asking")).unwrap();
+    let p2 = commands::agent_hello(&conn, WS, "IndexerBot", None, Some("asking"), None, None, None).unwrap();
     assert_eq!(p2.status, "asking");
     // Role survives when not re-sent (COALESCE).
     assert_eq!(p2.role.as_deref(), Some("indexer"));
@@ -122,7 +122,7 @@ fn expired_claim_can_be_taken_over() {
 #[test]
 fn stale_heartbeat_goes_offline() {
     let conn = conn();
-    commands::agent_hello(&conn, WS, "Ghost", None, None).unwrap();
+    commands::agent_hello(&conn, WS, "Ghost", None, None, None, None, None).unwrap();
     // Age the heartbeat beyond the presence TTL.
     conn.execute(
         &format!(
@@ -150,8 +150,8 @@ fn new_claim_replaces_agents_previous_one() {
 #[test]
 fn unknown_workspace_and_bad_status_rejected() {
     let conn = conn();
-    assert!(commands::agent_hello(&conn, "nope", "X", None, None).is_err());
-    assert!(commands::agent_hello(&conn, WS, "X", None, Some("sleeping")).is_err());
+    assert!(commands::agent_hello(&conn, "nope", "X", None, None, None, None, None).is_err());
+    assert!(commands::agent_hello(&conn, WS, "X", None, Some("sleeping"), None, None, None).is_err());
     assert!(commands::agent_claim(&conn, WS, "X", "   ", None, None).is_err());
 }
 
@@ -168,7 +168,11 @@ fn remove_presence_forgets_agent() {
 fn presence_tables_migrated() {
     let conn = storage::open_db_memory().unwrap();
     assert_eq!(storage::schema_version(&conn).unwrap(), storage::SCHEMA_VERSION);
-    assert_eq!(storage::SCHEMA_VERSION, 8);
+    assert_eq!(storage::SCHEMA_VERSION, 9);
+    let n: i64 = conn
+        .query_row("SELECT COUNT(*) FROM agent_activity", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
     let n: i64 = conn
         .query_row("SELECT COUNT(*) FROM agent_presence", [], |r| r.get(0))
         .unwrap();

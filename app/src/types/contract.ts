@@ -430,6 +430,24 @@ export interface AgentPresence {
   online: boolean;
   /** Non-expired claims held by this agent. */
   claims: AgentClaim[];
+  /** Where the agent works right now: workspace-relative file (migration 0009). */
+  file?: string | null;
+  /** Line inside `file` (optional). */
+  line?: number | null;
+  /** Symbol inside `file` (optional). */
+  symbol?: string | null;
+}
+
+/** One entry of an agent's activity journal (migration 0009). */
+export interface AgentActivity {
+  id: number;
+  agent: string;
+  /** Short action label: claim | release | edit | read | note | ask | ... */
+  action: string;
+  path: string | null;
+  line: number | null;
+  note: string | null;
+  at: string;
 }
 
 /** Result of a claim: granted, or a conflict naming the current holder. */

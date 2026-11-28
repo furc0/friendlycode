@@ -8,6 +8,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CONTRACT_VERSION,
+  type AgentActivity,
   type AgentClaim,
   type AgentPresence,
   type AgentRequest,
@@ -153,6 +154,67 @@ export async function releaseClaim(
       path,
     },
   });
+}
+
+// ---------------------------------------------------------------------------
+// Agent activity journal (migration 0009): what each agent is doing
+// ---------------------------------------------------------------------------
+
+/** Open a file in the editor (VS Code with line jump, OS fallback). */
+export async function openInEditor(path: string, line?: number | null): Promise<string> {
+  return invoke<string>("open_in_editor", { path, line: line ?? null });
+}
+
+export interface ActivityState {
+  /** Journal entries, newest first (all agents). */
+  entries: AgentActivity[];
+  /** Entries grouped by agent name. */
+  byAgent: Map<string, AgentActivity[]>;
+  refresh: () => Promise<void>;
+}
+
+/** Poll the activity journal while `workspaceId` is set. */
+export function useActivity(workspaceId: string | null): ActivityState {
+  const [entries, setEntries] = useState<AgentActivity[]>([]);
+  const cancelledRef = useRef(false);
+
+  const refresh = useCallback(async () => {
+    if (!workspaceId) return;
+    try {
+      const list = await invoke<AgentActivity[]>("activity_list", {
+        query: { contract_version: CONTRACT_VERSION, workspace_id: workspaceId, limit: 100 },
+      });
+      if (!cancelledRef.current) setEntries(Array.isArray(list) ? list : []);
+    } catch {
+      if (!cancelledRef.current) setEntries([]);
+    }
+  }, [workspaceId]);
+
+  useEffect(() => {
+    cancelledRef.current = false;
+    if (!workspaceId) {
+      setEntries([]);
+      return;
+    }
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), PRESENCE_POLL_MS);
+    return () => {
+      cancelledRef.current = true;
+      window.clearInterval(timer);
+    };
+  }, [workspaceId, refresh]);
+
+  const byAgent = useMemo(() => {
+    const m = new Map<string, AgentActivity[]>();
+    for (const e of entries) {
+      const list = m.get(e.agent);
+      if (list) list.push(e);
+      else m.set(e.agent, [e]);
+    }
+    return m;
+  }, [entries]);
+
+  return { entries, byAgent, refresh };
 }
 
 // ---------------------------------------------------------------------------

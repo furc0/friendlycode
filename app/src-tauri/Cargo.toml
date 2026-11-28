@@ -28,3 +28,16 @@ rfd = "0.15"
 # File-system watcher for auto-refresh rescans (contract v3).
 notify = "6"
 fc-core = { path = "../../crates/fc-core" }
+# share_connect handshake over http+https (rustls, no tokio).
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+# CreateProcessW(SUSPENDED) + job objects + pipes for the share children.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_JobObjects",
+  "Win32_System_Pipes",
+  "Win32_System_Threading",
+  "Win32_System_Console",
+  "Win32_System_Diagnostics_ToolHelp",
+] }

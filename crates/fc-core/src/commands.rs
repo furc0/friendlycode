@@ -5,7 +5,7 @@
 use rusqlite::Connection;
 
 use crate::contract::{
-    AgentMessage, AgentPresence, AgentRequest, AgentThread, AppSettings, ClaimOutcome, EditorTarget, IndexEvent,
+    AgentActivity, AgentMessage, AgentPresence, AgentRequest, AgentThread, AppSettings, ClaimOutcome, EditorTarget, IndexEvent,
     Neighborhood, NodeDetail, NodeNote, SearchHit, SourceSnippet, WorkspaceInfo,
 };
 use crate::error::CoreError;
@@ -397,15 +397,20 @@ pub fn delete_agent_thread(conn: &Connection, thread_id: &str) -> Result<bool, C
 
 /// Heartbeat / announce an agent (fc_agent_hello). Presence is independent
 /// of the map view: an agent that only opened a file is still visible.
+/// `file`/`line`/`symbol` report where the agent works right now (None keeps
+/// the previous location).
 pub fn agent_hello(
     conn: &Connection,
     workspace_id: &str,
     agent: &str,
     role: Option<&str>,
     status: Option<&str>,
+    file: Option<&str>,
+    line: Option<i64>,
+    symbol: Option<&str>,
 ) -> Result<AgentPresence, CoreError> {
     let agent = clean_author(agent)?;
-    storage::heartbeat(conn, workspace_id, &agent, role, status)
+    storage::heartbeat(conn, workspace_id, &agent, role, status, file, line, symbol)
 }
 
 /// Claim a file before editing it (fc_agent_claim). On conflict the current
@@ -419,7 +424,19 @@ pub fn agent_claim(
     ttl_secs: Option<i64>,
 ) -> Result<ClaimOutcome, CoreError> {
     let agent = clean_author(agent)?;
-    storage::claim_file(conn, workspace_id, &agent, rel_path, note, ttl_secs)
+    let outcome = storage::claim_file(conn, workspace_id, &agent, rel_path, note, ttl_secs)?;
+    if outcome.granted {
+        let _ = storage::log_activity(
+            conn,
+            workspace_id,
+            &agent,
+            "claim",
+            Some(rel_path),
+            None,
+            note,
+        );
+    }
+    Ok(outcome)
 }
 
 /// Release a previously claimed file (fc_agent_release).
@@ -430,7 +447,35 @@ pub fn agent_release(
     rel_path: &str,
 ) -> Result<bool, CoreError> {
     let agent = clean_author(agent)?;
-    storage::release_claim(conn, workspace_id, &agent, rel_path)
+    let released = storage::release_claim(conn, workspace_id, &agent, rel_path)?;
+    if released {
+        let _ = storage::log_activity(conn, workspace_id, &agent, "release", Some(rel_path), None, None);
+    }
+    Ok(released)
+}
+
+/// Append an entry to the agent's activity journal (fc_agent_activity).
+pub fn agent_activity(
+    conn: &Connection,
+    workspace_id: &str,
+    agent: &str,
+    action: &str,
+    path: Option<&str>,
+    line: Option<i64>,
+    note: Option<&str>,
+) -> Result<AgentActivity, CoreError> {
+    let agent = clean_author(agent)?;
+    storage::log_activity(conn, workspace_id, &agent, action, path, line, note)
+}
+
+/// Activity journal for the UI / agents (fc_activity_list), newest first.
+pub fn activity_list(
+    conn: &Connection,
+    workspace_id: &str,
+    agent: Option<&str>,
+    limit: Option<i64>,
+) -> Result<Vec<AgentActivity>, CoreError> {
+    storage::activity_list(conn, workspace_id, agent, limit.unwrap_or(50))
 }
 
 /// Who is online and what they are editing (fc_presence_list).

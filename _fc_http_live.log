@@ -1,0 +1,2 @@
+friendlycode-mcp: db=C:\Users\Egor\AppData\Roaming\dev.friendlycode.app\fc.db workspace=Some("\\\\?\\D:\\AICODINGMAP")
+friendlycode-mcp: HTTP MCP on http://127.0.0.1:8899/mcp (healthz: /healthz), auth: Bearer key required

@@ -23,7 +23,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use fc_core::commands;
 use fc_core::contract::{
-    AgentMessage, AgentPresence, AgentRequest, AgentThread, AgentThreadDetail, AgentThreadQuery,
+    AgentActivity, AgentMessage, AgentPresence, AgentRequest, AgentThread, AgentThreadDetail, AgentThreadQuery,
     AppSettings, ChildrenQuery, CreateAgentThread, FileGraphQuery, FileGraphResult, IndexEvent,
     ListAgentThreads, ListFilesQuery, Neighborhood, NeighborhoodQuery, NodeDetail,
     NodeDetailQuery, NodeDto, NodeNote, NodeNoteQuery, OpenWorkspace, PostAgentMessage,
@@ -31,6 +31,9 @@ use fc_core::contract::{
     SourceSnippetQuery, StalenessReport, WorkspaceInfo,
 };
 use fc_core::{storage, CONTRACT_VERSION};
+
+pub mod share;
+pub use share::{ConnectResult, DiscoveredShare, ShareInfo, ShareManager};
 
 /// File-watcher handle for auto-refresh (contract v3). Dropping it stops
 /// the OS watcher; dropping `tx` ends the debounce thread.
@@ -580,6 +583,98 @@ fn presence_list(
     commands::presence_list(conn, &query.workspace_id).map_err(|e| e.to_string())
 }
 
+/// Tolerant shape for `activity_list`: `{ query: { workspace_id, agent?,
+/// limit? } }`.
+#[derive(Debug, Deserialize)]
+struct ActivityListQuery {
+    contract_version: u32,
+    #[serde(alias = "workspaceId")]
+    workspace_id: String,
+    agent: Option<String>,
+    limit: Option<i64>,
+}
+
+/// Activity journal (what agents have been doing), newest first.
+#[tauri::command]
+fn activity_list(
+    query: ActivityListQuery,
+    state: State<'_, AppState>,
+) -> Result<Vec<AgentActivity>, String> {
+    require_version("activity_list", query.contract_version)?;
+    let guard = db(&state)?;
+    let conn = guard.as_ref().ok_or("database is not initialized")?;
+    commands::activity_list(conn, &query.workspace_id, query.agent.as_deref(), query.limit)
+        .map_err(|e| e.to_string())
+}
+
+/// Open a workspace-relative (or absolute) file in the editor, jumping to
+/// `line` when given. Tries VS Code (`code --goto`), falls back to the OS
+/// default handler. Returns the strategy used.
+#[tauri::command]
+fn open_in_editor(
+    path: String,
+    line: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let p = std::path::Path::new(&path);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        // Resolve workspace-relative paths against the current workspace root.
+        let root = current(&state)?
+            .ok_or_else(|| "no workspace is open".to_string())?
+            .root_path;
+        std::path::Path::new(&root).join(p)
+    };
+    if !abs.exists() {
+        return Err(format!("file not found: {}", abs.display()));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Some(ln) = line {
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "code", "--goto"])
+                .arg(format!("{}:{}", abs.display(), ln))
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            if let Ok(o) = out {
+                if o.status.success() {
+                    return Ok("vscode".into());
+                }
+            }
+        } else {
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "code"])
+                .arg(&abs)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            if let Ok(o) = out {
+                if o.status.success() {
+                    return Ok("vscode".into());
+                }
+            }
+        }
+        // Fallback: OS default handler (no line jump possible).
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", ""])
+            .arg(&abs)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok("default".into())
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&abs)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok("default".into())
+    }
+}
+
 /// Force-release a claim (human override: hello/claim go through MCP, the
 /// human only needs to free a stuck claim). `{ query: { workspace_id, agent,
 /// path } }` -> true when a claim was removed.
@@ -938,6 +1033,52 @@ fn set_settings(
 }
 
 // ---------------------------------------------------------------------------
+// MCP share (contract v8) — thin adapters over share::ShareManager
+// ---------------------------------------------------------------------------
+
+/// Open fc.db read-only-ish just to derive the discovery name (last
+/// workspace folder). Never fails the share: None -> generic name.
+fn share_conn<'a>(
+    state: &'a State<'_, AppState>,
+) -> Option<std::sync::MutexGuard<'a, Option<Connection>>> {
+    state.db.lock().ok()
+}
+
+#[tauri::command]
+fn share_start(
+    mode: String,
+    port: Option<u16>,
+    state: State<'_, AppState>,
+    share: State<'_, ShareManager>,
+) -> Result<ShareInfo, String> {
+    // share_start blocks (spawn + up to 15 s ngrok wait) — Tauri runs
+    // commands on the IPC thread pool, so the UI stays responsive.
+    let guard = share_conn(&state);
+    let conn = guard.as_ref().and_then(|g| g.as_ref());
+    share.start(&mode, port, conn)
+}
+
+#[tauri::command]
+fn share_stop(share: State<'_, ShareManager>) -> Result<(), String> {
+    share.stop()
+}
+
+#[tauri::command]
+fn share_status(share: State<'_, ShareManager>) -> Option<ShareInfo> {
+    share.status()
+}
+
+#[tauri::command]
+fn share_connect(url: String, code: String) -> Result<ConnectResult, String> {
+    Ok(share::share_connect(url, code))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn share_scan(timeout_ms: Option<u64>) -> Vec<DiscoveredShare> {
+    share::share_scan(timeout_ms)
+}
+
+// ---------------------------------------------------------------------------
 // App wiring
 // ---------------------------------------------------------------------------
 
@@ -945,6 +1086,7 @@ fn set_settings(
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
+        .manage(ShareManager::default())
         .setup(|app| {
             let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -983,6 +1125,8 @@ pub fn run() {
             set_agent_thread_state,
             delete_agent_thread,
             presence_list,
+            activity_list,
+            open_in_editor,
             agent_release,
             agent_ask,
             agent_answer,
@@ -990,7 +1134,12 @@ pub fn run() {
             request_withdraw,
             request_list,
             get_settings,
-            set_settings
+            set_settings,
+            share_start,
+            share_stop,
+            share_status,
+            share_connect,
+            share_scan
         ])
         .run(tauri::generate_context!())
         .expect("error while running FriendlyCode shell");

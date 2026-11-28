@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AgentClaim, EdgeDto, EdgeType, NodeDto, NodeKind } from "../types/contract";
 import { useI18n, type TKey } from "../lib/i18n";
 import { agentColor, agentInitials, normPath } from "../lib/presence";
+import type { ShareInfo } from "../lib/share";
 
 interface Props {
   nodes: NodeDto[];
@@ -19,6 +20,9 @@ interface Props {
    *  Fetched for the whole workspace at once — markers never depend on
    *  which node is selected or currently opened. */
   claimsByPath?: Map<string, AgentClaim[]>;
+  /** Live MCP share info (contract v8): when non-null the workspace root
+   *  node gets a 📡 badge with a "Project shared: LAN :port / ngrok" tip. */
+  shareInfo?: ShareInfo | null;
   onSelect: (id: string, kind?: string) => void;
   onReset: () => void;
 }
@@ -118,6 +122,7 @@ export function CenterMap({
   parentOf,
   loading,
   claimsByPath,
+  shareInfo,
   onSelect,
   onReset,
 }: Props) {
@@ -437,6 +442,22 @@ export function CenterMap({
     [claimsByPath, fileById],
   );
 
+  // Share marker (contract v8): the workspace "root" on the map is the
+  // first file node of the overview ring (the map has no dedicated
+  // workspace node) — it gets the 📡 badge while the share is live.
+  const shareRootId = useMemo(() => {
+    if (!shareInfo) return null;
+    const f = nodes
+      .filter((n) => n.kind === "file")
+      .sort((a, b) => a.id.localeCompare(b.id))[0];
+    return f?.id ?? null;
+  }, [shareInfo, nodes]);
+  const shareTip = shareInfo
+    ? shareInfo.mode === "ngrok"
+      ? t("share.mapTipNgrok")
+      : t("share.mapTipLan", { port: shareInfo.port })
+    : "";
+
   const k = view.k;
   // Counter-scaled label sizes: on-screen font stays within FONT_MIN..FONT_MAX
   // regardless of zoom; the halo stroke (3px on screen) scales with the text.
@@ -735,6 +756,31 @@ export function CenterMap({
                     </g>
                   );
                 })}
+                {/* Share marker (contract v8): 📡 on the workspace root
+                    while the MCP server is shared (LAN/ngrok). */}
+                {shareInfo && node.id === shareRootId && (
+                  <g className="share-badge" pointerEvents="none">
+                    <circle
+                      cx={p.x - r * 0.85}
+                      cy={p.y - r * 0.85}
+                      r={7}
+                      fill={shareInfo.mode === "ngrok" ? "#58a6ff" : "#3fb950"}
+                      stroke="#0e1116"
+                      strokeWidth={1.5 / Math.sqrt(k)}
+                    >
+                      <title>{shareTip}</title>
+                    </circle>
+                    <text
+                      x={p.x - r * 0.85}
+                      y={p.y - r * 0.85 + 3}
+                      textAnchor="middle"
+                      fontSize={clamp(8 / k, 6 / k, 9 / k)}
+                    >
+                      📡
+                      <title>{shareTip}</title>
+                    </text>
+                  </g>
+                )}
                 {showLabel && (
                   <text
                     x={p.x}

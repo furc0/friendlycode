@@ -3,6 +3,9 @@
 //! every path is unit-testable with an in-memory DB; `main.rs` is a thin
 //! stdin/stdout loop around [`Server::handle`].
 
+pub mod discover;
+pub mod http;
+
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
@@ -111,6 +114,8 @@ impl Server {
             "fc_talk_resolve" => self.tool_talk_resolve(&args),
             "fc_talk_watch" => self.tool_talk_watch(&args),
             "fc_agent_hello" => self.tool_agent_hello(&args),
+            "fc_agent_activity" => self.tool_agent_activity(&args),
+            "fc_activity_list" => self.tool_activity_list(&args),
             "fc_agent_claim" => self.tool_agent_claim(&args),
             "fc_agent_release" => self.tool_agent_release(&args),
             "fc_presence_list" => self.tool_presence_list(),
@@ -518,14 +523,55 @@ impl Server {
     // ------------------------------------------------------------------
 
     /// Heartbeat: announce this agent so it appears on the presence map.
+    /// Optionally reports where the agent works right now (file/line/symbol).
     fn tool_agent_hello(&self, args: &Value) -> Result<Value, RpcError> {
         let agent = arg_str(args, "agent")?;
         let role = args.get("role").and_then(|v| v.as_str());
         let status = args.get("status").and_then(|v| v.as_str());
-        let presence =
-            commands::agent_hello(&self.conn, self.workspace_id()?, &agent, role, status)
-                .map_err(RpcError::from_core)?;
+        let file = args.get("file").and_then(|v| v.as_str());
+        let line = args.get("line").and_then(|v| v.as_i64());
+        let symbol = args.get("symbol").and_then(|v| v.as_str());
+        let presence = commands::agent_hello(
+            &self.conn,
+            self.workspace_id()?,
+            &agent,
+            role,
+            status,
+            file,
+            line,
+            symbol,
+        )
+        .map_err(RpcError::from_core)?;
         serde_json::to_value(&presence).map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))
+    }
+
+    /// Append an entry to the agent's activity journal (what I am doing).
+    fn tool_agent_activity(&self, args: &Value) -> Result<Value, RpcError> {
+        let agent = arg_str(args, "agent")?;
+        let action = arg_str(args, "action")?;
+        let path = args.get("path").and_then(|v| v.as_str());
+        let line = args.get("line").and_then(|v| v.as_i64());
+        let note = args.get("note").and_then(|v| v.as_str());
+        let entry = commands::agent_activity(
+            &self.conn,
+            self.workspace_id()?,
+            &agent,
+            &action,
+            path,
+            line,
+            note,
+        )
+        .map_err(RpcError::from_core)?;
+        serde_json::to_value(&entry).map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))
+    }
+
+    /// Read the activity journal (newest first), optionally per agent.
+    fn tool_activity_list(&self, args: &Value) -> Result<Value, RpcError> {
+        let agent = args.get("agent").and_then(|v| v.as_str());
+        let limit = args.get("limit").and_then(|v| v.as_i64());
+        let entries = commands::activity_list(&self.conn, self.workspace_id()?, agent, limit)
+            .map_err(RpcError::from_core)?;
+        Ok(json!({ "entries": entries }))
     }
 
     /// Claim a file before editing. Conflict -> `granted:false` + holder in
@@ -813,15 +859,44 @@ pub fn tool_defs() -> Value {
         },
         {
             "name": "fc_agent_hello",
-            "description": "Presence heartbeat: announce yourself on the agent map. Call at the START of your work and periodically (presence expires after ~2 minutes). status: idle | editing | asking.",
+            "description": "Presence heartbeat: announce yourself on the agent map. Call at the START of your work and periodically (presence expires after ~2 minutes). status: idle | editing | asking. Optionally report WHERE you work right now (file/line/symbol) — the UI shows it next to your profile and clicking it opens the file.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "agent": { "type": "string", "description": "Your agent name, e.g. IndexerBot" },
                     "role": { "type": "string", "description": "Free-form role, e.g. indexer / tester" },
-                    "status": { "type": "string", "enum": ["idle", "editing", "asking"] }
+                    "status": { "type": "string", "enum": ["idle", "editing", "asking"] },
+                    "file": { "type": "string", "description": "Workspace-relative file you are working in right now" },
+                    "line": { "type": "integer", "description": "Line inside the file (optional)" },
+                    "symbol": { "type": "string", "description": "Symbol/function inside the file (optional)" }
                 },
                 "required": ["agent"]
+            }
+        },
+        {
+            "name": "fc_agent_activity",
+            "description": "Log one action into your activity journal (what you are doing): the human sees the history next to your profile. action examples: read | edit | note | test | ask | think. Include path/line when relevant.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": { "type": "string", "description": "Your agent name" },
+                    "action": { "type": "string", "description": "Short action label (read/edit/note/test/…)" },
+                    "path": { "type": "string", "description": "Workspace-relative file (optional)" },
+                    "line": { "type": "integer" },
+                    "note": { "type": "string", "description": "What exactly you did (one line)" }
+                },
+                "required": ["agent", "action"]
+            }
+        },
+        {
+            "name": "fc_activity_list",
+            "description": "Read the activity journal (newest first): what agents have been doing — actions, files, times. Optionally filter by agent.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": { "type": "string", "description": "Only this agent (optional)" },
+                    "limit": { "type": "integer", "description": "Max entries (default 50)" }
+                }
             }
         },
         {
@@ -1004,19 +1079,59 @@ mod tests {
             .handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
             .unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 24);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
             "fc_status", "fc_search", "fc_node", "fc_callers", "fc_callees", "fc_source",
             "fc_reindex",
             "fc_talk_list", "fc_talk_open", "fc_talk_create", "fc_talk_post", "fc_talk_resolve",
             "fc_talk_watch",
-            "fc_agent_hello", "fc_agent_claim", "fc_agent_release", "fc_presence_list",
+            "fc_agent_hello", "fc_agent_activity", "fc_activity_list",
+            "fc_agent_claim", "fc_agent_release", "fc_presence_list",
             "fc_agent_ask", "fc_agent_answer", "fc_requests_list", "fc_request_fulfill",
             "fc_request_withdraw",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
+    }
+
+    #[test]
+    fn activity_journal_and_location() {
+        let srv = server();
+        // Hello with a location: the agent "sits" in a file.
+        let h = call(
+            &srv,
+            "fc_agent_hello",
+            json!({"agent": "Alice", "status": "editing", "file": "src/app.rs", "line": 42, "symbol": "main"}),
+        );
+        assert_eq!(h["file"], "src/app.rs");
+        assert_eq!(h["line"], 42);
+        assert_eq!(h["symbol"], "main");
+
+        // Journal entries are recorded and readable.
+        let a1 = call(&srv, "fc_agent_activity", json!({"agent": "Alice", "action": "read", "path": "src/app.rs", "note": "review"}));
+        assert_eq!(a1["action"], "read");
+        call(&srv, "fc_agent_activity", json!({"agent": "Bob", "action": "edit", "path": "src/db.rs"}));
+
+        let all = call(&srv, "fc_activity_list", json!({}));
+        assert_eq!(all["entries"].as_array().unwrap().len(), 2);
+        // Newest first: Bob's entry comes first.
+        assert_eq!(all["entries"][0]["agent"], "Bob");
+
+        let only_alice = call(&srv, "fc_activity_list", json!({"agent": "Alice"}));
+        let arr = only_alice["entries"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["note"], "review");
+
+        // Claiming a file moves the agent's current location there.
+        call(&srv, "fc_agent_claim", json!({"agent": "Alice", "path": "src/new.rs"}));
+        let list = call(&srv, "fc_presence_list", json!({}));
+        let alice = list["agents"].as_array().unwrap().iter().find(|a| a["agent"] == "Alice").unwrap();
+        assert_eq!(alice["file"], "src/new.rs");
+        // Claim itself is journaled.
+        let alice_log = call(&srv, "fc_activity_list", json!({"agent": "Alice"}));
+        let acts: Vec<&str> = alice_log["entries"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
+        assert!(acts.contains(&"claim"), "claim should be journaled: {acts:?}");
     }
 
     #[test]

@@ -15,8 +15,10 @@ import {
   answerRequest,
   askAgent,
   fulfillRequest,
+  openInEditor,
   seenSeconds,
   withdrawRequest,
+  type ActivityState,
   type PresenceState,
   type RequestsState,
 } from "../lib/presence";
@@ -33,6 +35,8 @@ interface Props {
   anchorNodeName: string | null;
   /** Live agent presence (contract v6) polled by App for the whole app. */
   presence: PresenceState;
+  /** Activity journal (migration 0009) polled by App for the whole app. */
+  activity: ActivityState;
   /** Live negotiation requests (contract v7) polled by App for the whole app. */
   requests: RequestsState;
   /** Which dialog tab is shown (App switches it from the header badge). */
@@ -65,6 +69,7 @@ export function AgentTalk({
   anchorNodeId,
   anchorNodeName,
   presence,
+  activity,
   requests,
   tab,
   onTab,
@@ -92,6 +97,14 @@ export function AgentTalk({
   // Inline wait_until picker: request id -> datetime-local value.
   const [waitFor, setWaitFor] = useState<string | null>(null);
   const [waitVal, setWaitVal] = useState("");
+  // Activity journal: agent whose history is expanded (migration 0009).
+  const [historyOpen, setHistoryOpen] = useState<string | null>(null);
+  const [editorErr, setEditorErr] = useState<string | null>(null);
+
+  const openFile = useCallback((path: string, line?: number | null) => {
+    setEditorErr(null);
+    void openInEditor(path, line).catch((e) => setEditorErr(String(e)));
+  }, []);
 
   const refresh = useCallback(async () => {
     if (!workspaceId) return;
@@ -460,6 +473,7 @@ export function AgentTalk({
               : t("talk.subtitle")}
         </p>
         {error && <div className="error">{t("talk.err", { msg: error })}</div>}
+        {editorErr && <div className="error">{editorErr}</div>}
 
         {tab === "online" ? (
           <div className="presence-panel" data-testid="presence-panel">
@@ -505,6 +519,56 @@ export function AgentTalk({
                       <span className="presence-meta mono">
                         {t("presence.seen", { n: seenSeconds(a.last_seen_at) })}
                       </span>
+                      {(a.file || (activity.byAgent.get(a.agent)?.length ?? 0) > 0) && (
+                        <span className="presence-where">
+                          {a.file && (
+                            <button
+                              className="btn presence-file mono"
+                              title={t("presence.openFile", { file: a.file, line: a.line ?? 1 })}
+                              onClick={() => openFile(a.file!, a.line)}
+                              data-testid={`file-${a.agent}`}
+                            >
+                              📍 {a.file}
+                              {a.line ? `:${a.line}` : ""}
+                              {a.symbol ? ` · ${a.symbol}` : ""}
+                            </button>
+                          )}
+                          {(activity.byAgent.get(a.agent)?.length ?? 0) > 0 && (
+                            <button
+                              className="btn presence-history-toggle"
+                              onClick={() =>
+                                setHistoryOpen((cur) => (cur === a.agent ? null : a.agent))
+                              }
+                              data-testid={`history-${a.agent}`}
+                              title={t("presence.historyTitle")}
+                            >
+                              {historyOpen === a.agent ? "▾" : "▸"} {t("presence.history")} (
+                              {activity.byAgent.get(a.agent)!.length})
+                            </button>
+                          )}
+                          {historyOpen === a.agent && (
+                            <ul className="presence-history" data-testid={`history-list-${a.agent}`}>
+                              {activity.byAgent.get(a.agent)!.slice(0, 12).map((e) => (
+                                <li key={e.id} className="presence-history-item mono">
+                                  <span className={`act-kind act-${e.action}`}>{e.action}</span>
+                                  {e.path ? (
+                                    <button
+                                      className="presence-history-path"
+                                      onClick={() => openFile(e.path!, e.line)}
+                                      title={t("presence.openFile", { file: e.path, line: e.line ?? 1 })}
+                                    >
+                                      {e.path}
+                                      {e.line ? `:${e.line}` : ""}
+                                    </button>
+                                  ) : null}
+                                  {e.note ? <em className="presence-history-note">{e.note}</em> : null}
+                                  <span className="presence-history-at">{shortTime(e.at)}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </span>
+                      )}
                     </span>
                     <span className="presence-claims">
                       {activeClaims(a).map((c) => (

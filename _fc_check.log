@@ -1,0 +1,20 @@
+﻿cargo :     Checking friendly-code-shell v0.1.0 (D:\AICODINGMAP\app\src-tauri)
+At D:\AICODINGMAP\_fc_shell_check.ps1:2 char:1
++ cargo check 2>&1 | Out-File -Encoding utf8 d:\AICODINGMAP\_fc_check.l ...
++ ~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Checking fr...\app\src-tauri):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+warning: method `terminate` is never used
+   --> src\share.rs:130:8
+    |
+ 88 | impl JobHandle {
+    | -------------- method in this implementation
+...
+130 |     fn terminate(&self) {
+    |        ^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `friendly-code-shell` (lib) generated 1 warning
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.48s

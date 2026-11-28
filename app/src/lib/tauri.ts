@@ -8,6 +8,7 @@ import {
   type AgentClaim,
   type AgentMessage,
   type AgentPresence,
+  type AgentActivity,
   type AgentRequest,
   type AgentThread,
   type AgentThreadDetail,
@@ -880,6 +881,9 @@ const mockPresence: AgentPresence[] = [
     last_seen_at: mockNow(),
     online: true,
     claims: [mockClaim("src/player.rs", "IndexerBot", "fix collision", 15)],
+    file: "src/player.rs",
+    line: 88,
+    symbol: "Player::move_to",
   },
   {
     agent: "TestRunner",
@@ -891,6 +895,9 @@ const mockPresence: AgentPresence[] = [
       mockClaim("tests/test_player_death.rs", "TestRunner", "assert death anim", 15),
       mockClaim("src/health.rs", "TestRunner", null, 15),
     ],
+    file: "tests/test_player_death.rs",
+    line: 24,
+    symbol: null,
   },
   {
     agent: "RefactorBot",
@@ -910,6 +917,16 @@ const mockPresence: AgentPresence[] = [
     claims: [],
   },
 ];
+
+const mockActivity: AgentActivity[] = [
+  { id: 3, agent: "TestRunner", action: "test", path: "tests/test_player_death.rs", line: null, note: "cargo test: 12 passed", at: mockNow() },
+  { id: 2, agent: "IndexerBot", action: "edit", path: "src/player.rs", line: 88, note: "fix collision detection", at: mockNow() },
+  { id: 1, agent: "IndexerBot", action: "claim", path: "src/player.rs", line: null, note: "fix collision", at: mockNow() },
+];
+
+function mockActivityList(): AgentActivity[] {
+  return mockActivity.map((a) => ({ ...a }));
+}
 
 function mockPresenceList(): AgentPresence[] {
   // Heartbeats refresh so the demo stays "online" across a session.
@@ -1051,6 +1068,106 @@ function mockRequestWithdraw(requestId: string, by: string): AgentRequest {
   r.answered_by = by.trim() || null;
   r.answered_at = mockNow();
   return { ...r };
+}
+
+// ---------------------------------------------------------------------------
+// MCP share (contract v8): in-memory virtual share server for mock mode
+// ---------------------------------------------------------------------------
+
+interface MockShareInfo {
+  mode: "lan" | "ngrok";
+  host: string;
+  port: number;
+  url: string;
+  key: string;
+  public_url: string | null;
+  started_at: string;
+}
+
+let mockShare: MockShareInfo | null = null;
+
+/** 6-char uppercase access code (letters+digits, unambiguous-looking). */
+function mockShareKey(): string {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let s = "";
+  for (let i = 0; i < 6; i += 1) {
+    s += alphabet[Math.floor(Math.random() * alphabet.length)];
+  }
+  return s;
+}
+
+function mockShareStart(mode: unknown, port: unknown): MockShareInfo {
+  const m = mode === "ngrok" ? "ngrok" : "lan";
+  const requested =
+    typeof port === "number" && Number.isFinite(port) && port > 0
+      ? Math.floor(port)
+      : 8899;
+  // Demo quirk mirroring the shell: port 80 is privileged and busy.
+  if (requested < 1024) throw new Error(`порт ${requested} занят или недоступен`);
+  if (m === "ngrok") {
+    // Demo the real failure mode: without ngrok installed the shell errors.
+    // In the mock we "have" ngrok, so the tunnel just comes up.
+    mockShare = {
+      mode: m,
+      host: "127.0.0.1",
+      port: requested,
+      url: `http://127.0.0.1:${requested}/mcp`,
+      key: mockShareKey(),
+      public_url: "https://demo-tunnel.ngrok-free.dev/mcp",
+      started_at: new Date().toISOString(),
+    };
+  } else {
+    mockShare = {
+      mode: m,
+      host: "192.168.1.42",
+      port: requested,
+      url: `http://192.168.1.42:${requested}/mcp`,
+      key: mockShareKey(),
+      public_url: null,
+      started_at: new Date().toISOString(),
+    };
+  }
+  return { ...mockShare };
+}
+
+function mockShareConnect(url: unknown, code: unknown) {
+  const u = typeof url === "string" ? url.trim() : "";
+  const c = typeof code === "string" ? code.trim().toUpperCase() : "";
+  if (!u) return { ok: false, error: "Укажите URL сервера друга", config: "" };
+  if (!/^https?:\/\//i.test(u))
+    return { ok: false, error: "URL должен начинаться с http:// или https://", config: "" };
+  if (!c) return { ok: false, error: "Введите код доступа", config: "" };
+  // Demo validation: a 22-char hex-looking URL or any reachable host passes;
+  // a wrong-length code fails like the real handshake.
+  if (c.length !== 6)
+    return { ok: false, error: "Код доступа должен содержать 6 символов", config: "" };
+  const name = (() => {
+    try {
+      return new URL(u).host;
+    } catch {
+      return u;
+    }
+  })();
+  const config = JSON.stringify(
+    {
+      mcpServers: {
+        [`friend-${name}`]: { url: u, headers: { "X-Share-Key": c } },
+      },
+    },
+    null,
+    2,
+  );
+  return { ok: true, config };
+}
+
+function mockShareScan(): {
+  name: string;
+  host: string;
+  port: number;
+  key_required: boolean;
+}[] {
+  // One simulated friend's share on the LAN.
+  return [{ name: "Masha's FriendlyCode", host: "192.168.1.57", port: 8899, key_required: true }];
 }
 
 async function mockInvoke(
@@ -1228,6 +1345,10 @@ async function mockInvoke(
     }
     case "presence_list":
       return mockPresenceList();
+    case "activity_list":
+      return mockActivityList();
+    case "open_in_editor":
+      return "mock";
     case "agent_release": {
       const q = (args?.query ?? args) as unknown as Record<string, unknown>;
       return mockAgentRelease(
@@ -1274,6 +1395,18 @@ async function mockInvoke(
         typeof q?.by_agent === "string" ? q.by_agent : "",
       );
     }
+    case "share_start": {
+      return mockShareStart(args?.mode, args?.port);
+    }
+    case "share_stop":
+      mockShare = null;
+      return null;
+    case "share_status":
+      return mockShare ? { ...mockShare } : null;
+    case "share_connect":
+      return mockShareConnect(args?.url, args?.code);
+    case "share_scan":
+      return mockShareScan();
     default:
       throw new Error(`mock mode: unknown command "${cmd}"`);
   }

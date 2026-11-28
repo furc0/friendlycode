@@ -235,6 +235,9 @@ const EN = {
   "presence.releaseTitle": "Force-release this claim (human override)",
   "presence.tip": "{agent} is editing",
   "presence.tipNote": "{agent} is editing ({note})",
+  "presence.openFile": "Open {file}:{line} in the editor",
+  "presence.history": "history",
+  "presence.historyTitle": "Show what this agent has been doing",
 
   // agent requests (contract v7)
   "talk.tab.requests": "Requests",
@@ -290,6 +293,48 @@ const EN = {
   "help.s4d":
     "The right panel lists incoming/outgoing relations with file:line evidence and the source code of the symbol.",
   "help.keys": "Shortcuts: R — project overview, H — this help, Esc — close.",
+
+  // MCP share (contract v8)
+  "share.btn": "Share",
+  "share.btnTitle": "Share this project's MCP server with a friend",
+  "share.title": "Sharing the MCP server",
+  "share.subtitle":
+    "Expose the project's MCP server to a friend over the LAN or the internet (ngrok).",
+  "share.mode.lan": "Local network",
+  "share.mode.ngrok": "Internet (ngrok)",
+  "share.modeTitle.lan": "Share inside the local network (LAN)",
+  "share.modeTitle.ngrok": "Share via an ngrok tunnel (requires ngrok installed)",
+  "share.port": "Port",
+  "share.portPlaceholder": "auto",
+  "share.portTitle": "TCP port for the server (leave empty for automatic)",
+  "share.start": "Start",
+  "share.stop": "Stop",
+  "share.running": "Sharing",
+  "share.stopped": "The server is not shared.",
+  "share.url": "Server address",
+  "share.copy": "Copy",
+  "share.copied": "Copied",
+  "share.key": "Access code",
+  "share.keyTitle": "Give this code to your friend — it is required to connect",
+  "share.copyKey": "Copy code",
+  "share.connect": "Connect to a friend",
+  "share.scan": "Find on the network",
+  "share.scanning": "Searching…",
+  "share.scanEmpty": "No shared servers found on the network.",
+  "share.found": "Found on the network",
+  "share.keyRequired": "code required",
+  "share.urlManual": "Or enter the URL manually",
+  "share.urlPlaceholder": "http://192.168.1.57:8899/mcp",
+  "share.code": "Access code",
+  "share.codePlaceholder": "6 characters",
+  "share.doConnect": "Connect",
+  "share.connecting": "Connecting…",
+  "share.config": "MCP config — paste into your client",
+  "share.copyConfig": "Copy config",
+  "share.ngrokHint":
+    "ngrok mode requires ngrok to be installed and in PATH (ngrok.com).",
+  "share.mapTipLan": "Project shared: LAN :{port}",
+  "share.mapTipNgrok": "Project shared: ngrok tunnel",
 } as const;
 
 export type TKey = keyof typeof EN;
@@ -493,6 +538,9 @@ const RU: Record<TKey, string> = {
   "presence.releaseTitle": "Принудительно снять заявку (решение человека)",
   "presence.tip": "{agent} редактирует",
   "presence.tipNote": "{agent} редактирует ({note})",
+  "presence.openFile": "Открыть {file}:{line} в редакторе",
+  "presence.history": "история",
+  "presence.historyTitle": "Показать, что делал этот агент",
 
   // agent requests (contract v7)
   "talk.tab.requests": "Запросы",
@@ -547,6 +595,48 @@ const RU: Record<TKey, string> = {
   "help.s4d":
     "Правая панель показывает входящие/исходящие связи с доказательством (файл:строка) и код символа.",
   "help.keys": "Горячие клавиши: R — обзор проекта, H — эта справка, Esc — закрыть.",
+
+  // MCP share (contract v8)
+  "share.btn": "Расшарить",
+  "share.btnTitle": "Расшарить MCP-сервер проекта другу",
+  "share.title": "Расшаривание MCP-сервера",
+  "share.subtitle":
+    "Откройте MCP-сервер проекта другу по локальной сети или через интернет (ngrok).",
+  "share.mode.lan": "Локальная сеть",
+  "share.mode.ngrok": "Интернет (ngrok)",
+  "share.modeTitle.lan": "Доступ внутри локальной сети (LAN)",
+  "share.modeTitle.ngrok": "Доступ через туннель ngrok (нужен установленный ngrok)",
+  "share.port": "Порт",
+  "share.portPlaceholder": "авто",
+  "share.portTitle": "TCP-порт сервера (пусто — выбрать автоматически)",
+  "share.start": "Запустить",
+  "share.stop": "Остановить",
+  "share.running": "Расшарено",
+  "share.stopped": "Сервер не расшарен.",
+  "share.url": "Адрес сервера",
+  "share.copy": "Копировать",
+  "share.copied": "Скопировано",
+  "share.key": "Код доступа",
+  "share.keyTitle": "Передайте этот код другу — он потребуется при подключении",
+  "share.copyKey": "Копировать код",
+  "share.connect": "Подключиться к другу",
+  "share.scan": "Найти в сети",
+  "share.scanning": "Ищем…",
+  "share.scanEmpty": "Расшаренных серверов в сети не найдено.",
+  "share.found": "Найдено в сети",
+  "share.keyRequired": "нужен код",
+  "share.urlManual": "Или введите URL вручную",
+  "share.urlPlaceholder": "http://192.168.1.57:8899/mcp",
+  "share.code": "Код",
+  "share.codePlaceholder": "6 символов",
+  "share.doConnect": "Подключить",
+  "share.connecting": "Подключаемся…",
+  "share.config": "Конфиг MCP — вставьте в клиент",
+  "share.copyConfig": "Копировать конфиг",
+  "share.ngrokHint":
+    "Для режима ngrok нужен установленный ngrok в PATH (ngrok.com).",
+  "share.mapTipLan": "Проект расшарен: LAN :{port}",
+  "share.mapTipNgrok": "Проект расшарен: туннель ngrok",
 };
 
 const DICT: Record<Lang, Record<TKey, string>> = { en: EN, ru: RU };

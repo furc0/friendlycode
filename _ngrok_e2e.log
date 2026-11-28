@@ -1,0 +1,20 @@
+{"t":"2026-11-28T03:39:21+0300","lvl":"info","msg":"no configuration paths supplied"}
+{"t":"2026-11-28T03:39:22+0300","lvl":"info","msg":"using configuration at default config path","path":"C:\\Users\\Egor\\AppData\\Local\\ngrok\\ngrok.yml"}
+{"t":"2026-11-28T03:39:22+0300","lvl":"info","msg":"open config file","path":"C:\\Users\\Egor\\AppData\\Local\\ngrok\\ngrok.yml","err":null}
+{"t":"2026-11-28T03:39:22+0300","lvl":"info","msg":"FIPS 140 mode","enabled":false}
+{"t":"2026-11-28T03:39:22+0300","lvl":"info","msg":"starting web service","obj":"web","addr":"127.0.0.1:4040","allow_hosts":null}
+{"t":"2026-11-28T03:39:23+0300","lvl":"info","msg":"client session established","obj":"tunnels.session"}
+{"t":"2026-11-28T03:39:23+0300","lvl":"info","msg":"tunnel session started","obj":"tunnels.session"}
+{"t":"2026-11-28T03:39:24+0300","lvl":"info","msg":"started tunnel","obj":"tunnels","name":"command_line","addr":{"Scheme":"http","Opaque":"","User":null,"Host":"localhost:8899","Path":"","Fragment":"","RawQuery":"","RawPath":"","RawFragment":"","ForceQuery":false,"OmitHost":false},"url":"https://whenever-shelf-nearly.ngrok-free.dev"}
+{"t":"2026-11-28T03:39:25+0300","lvl":"info","msg":"join connections","obj":"join","id":"b99e2c710df7","l":{"IP":"127.0.0.1","Port":8899,"Zone":""},"r":{"IP":"191.44.42.178","Port":49342,"Zone":""}}
+{"t":"2026-11-28T03:39:26+0300","lvl":"info","msg":"join connections","obj":"join","id":"f46feaafcb61","l":{"IP":"127.0.0.1","Port":8899,"Zone":""},"r":{"IP":"191.44.42.178","Port":37894,"Zone":""}}
+{"t":"2026-11-28T03:39:26+0300","lvl":"info","msg":"join connections","obj":"join","id":"e94de79c91df","l":{"IP":"127.0.0.1","Port":8899,"Zone":""},"r":{"IP":"191.44.42.178","Port":37902,"Zone":""}}
+{"t":"2026-11-28T03:39:26+0300","lvl":"info","msg":"join connections","obj":"join","id":"27f555f8b9e5","l":{"IP":"127.0.0.1","Port":8899,"Zone":""},"r":{"IP":"191.44.42.178","Port":37914,"Zone":""}}
+{"t":"2026-11-28T03:39:26+0300","lvl":"info","msg":"join connections","obj":"join","id":"7a25d46a986b","l":{"IP":"127.0.0.1","Port":8899,"Zone":""},"r":{"IP":"191.44.42.178","Port":37926,"Zone":""}}
+{"t":"2026-11-28T03:39:26+0300","lvl":"info","msg":"join connections","obj":"join","id":"599864ebf465","l":{"IP":"127.0.0.1","Port":8899,"Zone":""},"r":{"IP":"191.44.42.178","Port":37942,"Zone":""}}
+{"t":"2026-11-28T03:39:27+0300","lvl":"info","msg":"join connections","obj":"join","id":"2539704a306f","l":{"IP":"127.0.0.1","Port":8899,"Zone":""},"r":{"IP":"191.44.42.178","Port":37946,"Zone":""}}
+{"t":"2026-11-28T03:39:27+0300","lvl":"info","msg":"join connections","obj":"join","id":"b9250d0543e8","l":{"IP":"127.0.0.1","Port":8899,"Zone":""},"r":{"IP":"191.44.42.178","Port":37950,"Zone":""}}
+{"t":"2026-11-28T03:39:27+0300","lvl":"info","msg":"join connections","obj":"join","id":"4d03ec03f7de","l":{"IP":"127.0.0.1","Port":8899,"Zone":""},"r":{"IP":"191.44.42.178","Port":37952,"Zone":""}}
+{"t":"2026-11-28T03:39:27+0300","lvl":"info","msg":"join connections","obj":"join","id":"c6aa58a667ba","l":{"IP":"127.0.0.1","Port":8899,"Zone":""},"r":{"IP":"191.44.42.178","Port":37968,"Zone":""}}
+{"t":"2026-11-28T03:39:27+0300","lvl":"info","msg":"join connections","obj":"join","id":"c2fe1e2e5ec4","l":{"IP":"127.0.0.1","Port":8899,"Zone":""},"r":{"IP":"191.44.42.178","Port":37982,"Zone":""}}
+{"t":"2026-11-28T03:39:28+0300","lvl":"info","msg":"join connections","obj":"join","id":"a1a9d705da3b","l":{"IP":"127.0.0.1","Port":8899,"Zone":""},"r":{"IP":"191.44.42.178","Port":37996,"Zone":""}}

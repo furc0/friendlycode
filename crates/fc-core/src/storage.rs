@@ -25,9 +25,10 @@ const MIGRATION_0005: &str = include_str!("../migrations/0005_file_mtime.sql");
 const MIGRATION_0006: &str = include_str!("../migrations/0006_agent_talk.sql");
 const MIGRATION_0007: &str = include_str!("../migrations/0007_agent_presence.sql");
 const MIGRATION_0008: &str = include_str!("../migrations/0008_agent_requests.sql");
+const MIGRATION_0009: &str = include_str!("../migrations/0009_agent_activity.sql");
 
 /// Latest schema version shipped with this build.
-pub const SCHEMA_VERSION: u32 = 8;
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// Open (or create) the index database and apply pending migrations.
 pub fn open_db(path: impl AsRef<Path>) -> Result<Connection, CoreError> {
@@ -84,6 +85,7 @@ pub fn migrate(conn: &Connection) -> Result<u32, CoreError> {
         (6, "agent_talk", MIGRATION_0006),
         (7, "agent_presence", MIGRATION_0007),
         (8, "agent_requests", MIGRATION_0008),
+        (9, "agent_activity", MIGRATION_0009),
     ];
     for (version, name, sql) in migrations {
         if *version <= current {
@@ -468,7 +470,12 @@ pub fn delete_thread(conn: &Connection, thread_id: &str) -> Result<bool, CoreErr
 // Agent presence (contract v6, migration 0007)
 // ---------------------------------------------------------------------------
 
-use crate::contract::{DEFAULT_CLAIM_TTL_SECS, MAX_CLAIM_TTL_SECS, PRESENCE_TTL_SECS};
+use crate::contract::{
+    AgentActivity, DEFAULT_CLAIM_TTL_SECS, MAX_CLAIM_TTL_SECS, PRESENCE_TTL_SECS,
+};
+
+/// How many journal rows are kept per agent (append-only, oldest trimmed).
+pub const ACTIVITY_KEEP: i64 = 200;
 
 /// Normalize a workspace-relative path for claim keys: forward slashes,
 /// no leading "./" or "/", lowercase (Windows paths are case-insensitive,
@@ -517,28 +524,124 @@ fn require_workspace(conn: &Connection, workspace_id: &str) -> Result<(), CoreEr
 /// Heartbeat: register/refresh an agent's presence row. Presence exists
 /// independently of the map view — an agent that only opened a file (or
 /// nothing at all) is still visible via heartbeat + claims.
+/// `file`/`line`/`symbol` set where the agent works right now; `None`
+/// keeps the previously reported location (COALESCE semantics).
 pub fn heartbeat(
     conn: &Connection,
     workspace_id: &str,
     agent: &str,
     role: Option<&str>,
     status: Option<&str>,
+    file: Option<&str>,
+    line: Option<i64>,
+    symbol: Option<&str>,
 ) -> Result<AgentPresence, CoreError> {
     require_workspace(conn, workspace_id)?;
     let status = norm_status(status)?;
     let role = norm_role(role);
+    let file = file.map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
+    let symbol = symbol.map(|s| s.trim().chars().take(120).collect::<String>()).filter(|s| !s.is_empty());
     conn.execute(
-        "INSERT INTO agent_presence (workspace_id, agent, role, status, last_seen_at)
-         VALUES (?1, ?2, ?3, ?4, datetime('now'))
+        "INSERT INTO agent_presence (workspace_id, agent, role, status, last_seen_at, file, line, symbol)
+         VALUES (?1, ?2, ?3, ?4, datetime('now'), ?5, ?6, ?7)
          ON CONFLICT(workspace_id, agent) DO UPDATE SET
             role = COALESCE(excluded.role, agent_presence.role),
             status = excluded.status,
-            last_seen_at = datetime('now')",
-        params![workspace_id, agent, role, status],
+            last_seen_at = datetime('now'),
+            file = COALESCE(excluded.file, agent_presence.file),
+            line = COALESCE(excluded.line, agent_presence.line),
+            symbol = COALESCE(excluded.symbol, agent_presence.symbol)",
+        params![workspace_id, agent, role, status, file, line, symbol],
     )
     .map_err(|e| CoreError::Storage(e.to_string()))?;
     presence_of(conn, workspace_id, agent)?
         .ok_or_else(|| CoreError::Internal("presence vanished after upsert".into()))
+}
+
+/// Append one entry to the agent's activity journal and trim the oldest
+/// rows beyond ACTIVITY_KEEP for this agent.
+pub fn log_activity(
+    conn: &Connection,
+    workspace_id: &str,
+    agent: &str,
+    action: &str,
+    path: Option<&str>,
+    line: Option<i64>,
+    note: Option<&str>,
+) -> Result<AgentActivity, CoreError> {
+    require_workspace(conn, workspace_id)?;
+    let action = action.trim();
+    if action.is_empty() {
+        return Err(CoreError::Parse("activity action must not be empty".into()));
+    }
+    let action: String = action.chars().take(40).collect();
+    let path = path
+        .map(normalize_claim_path)
+        .filter(|p| !p.is_empty());
+    let note = note.map(|n| n.trim().chars().take(500).collect::<String>()).filter(|n| !n.is_empty());
+    conn.execute(
+        "INSERT INTO agent_activity (workspace_id, agent, action, path, line, note)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![workspace_id, agent, action, path, line, note],
+    )
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    conn.execute(
+        "DELETE FROM agent_activity WHERE workspace_id = ?1 AND agent = ?2
+           AND id NOT IN (
+             SELECT id FROM agent_activity WHERE workspace_id = ?1 AND agent = ?2
+             ORDER BY id DESC LIMIT ?3)",
+        params![workspace_id, agent, ACTIVITY_KEEP],
+    )
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    let id = conn.last_insert_rowid();
+    let at: String = conn.query_row("SELECT datetime('now')", [], |r| r.get(0))?;
+    Ok(AgentActivity {
+        id,
+        agent: agent.to_string(),
+        action,
+        path,
+        line,
+        note,
+        at,
+    })
+}
+
+/// Journal entries, newest first; optionally only for one agent.
+pub fn activity_list(
+    conn: &Connection,
+    workspace_id: &str,
+    agent: Option<&str>,
+    limit: i64,
+) -> Result<Vec<AgentActivity>, CoreError> {
+    let limit = limit.clamp(1, ACTIVITY_KEEP * 5) as i64;
+    let sql = match agent {
+        Some(_) =>
+            "SELECT id, agent, action, path, line, note, at FROM agent_activity
+             WHERE workspace_id = ?1 AND agent = ?2 ORDER BY id DESC LIMIT ?3",
+        None =>
+            "SELECT id, agent, action, path, line, note, at FROM agent_activity
+             WHERE workspace_id = ?1 ORDER BY id DESC LIMIT ?2",
+    };
+    let mut stmt = conn.prepare(sql).map_err(|e| CoreError::Storage(e.to_string()))?;
+    let rows = match agent {
+        Some(a) => stmt.query_map(params![workspace_id, a, limit], map_activity),
+        None => stmt.query_map(params![workspace_id, limit], map_activity),
+    }
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| CoreError::Storage(e.to_string()))
+}
+
+fn map_activity(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentActivity> {
+    Ok(AgentActivity {
+        id: r.get(0)?,
+        agent: r.get(1)?,
+        action: r.get(2)?,
+        path: r.get(3)?,
+        line: r.get(4)?,
+        note: r.get(5)?,
+        at: r.get(6)?,
+    })
 }
 
 fn map_claim(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentClaim> {
@@ -652,14 +755,16 @@ pub fn claim_file(
     )
     .map_err(|e| CoreError::Storage(e.to_string()))?;
     // Claiming implies editing: heartbeat the presence row so the agent is
-    // online on the map even if it never sent fc_agent_hello.
+    // online on the map even if it never sent fc_agent_hello. The claimed
+    // file becomes the agent's current location (migration 0009).
     tx.execute(
-        "INSERT INTO agent_presence (workspace_id, agent, role, status, last_seen_at)
-         VALUES (?1, ?2, NULL, 'editing', datetime('now'))
+        "INSERT INTO agent_presence (workspace_id, agent, role, status, last_seen_at, file)
+         VALUES (?1, ?2, NULL, 'editing', datetime('now'), ?3)
          ON CONFLICT(workspace_id, agent) DO UPDATE SET
             status = 'editing',
-            last_seen_at = datetime('now')",
-        params![workspace_id, agent],
+            last_seen_at = datetime('now'),
+            file = COALESCE(excluded.file, agent_presence.file)",
+        params![workspace_id, agent, path],
     )
     .map_err(|e| CoreError::Storage(e.to_string()))?;
     tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -719,7 +824,8 @@ pub fn presence_of(
     let row = conn
         .query_row(
             "SELECT agent, role, status, last_seen_at,
-                    (last_seen_at > datetime('now', ?2))
+                    (last_seen_at > datetime('now', ?2)),
+                    file, line, symbol
              FROM agent_presence WHERE workspace_id = ?1 AND agent = ?3",
             params![workspace_id, format!("-{PRESENCE_TTL_SECS} seconds"), agent],
             |r| {
@@ -730,6 +836,9 @@ pub fn presence_of(
                     last_seen_at: r.get(3)?,
                     online: r.get::<_, i64>(4)? != 0,
                     claims: Vec::new(),
+                    file: r.get(5)?,
+                    line: r.get(6)?,
+                    symbol: r.get(7)?,
                 })
             },
         )
@@ -780,7 +889,8 @@ pub fn presence_snapshot(
     let mut stmt = conn
         .prepare(
             "SELECT agent, role, status, last_seen_at,
-                    (last_seen_at > datetime('now', ?2))
+                    (last_seen_at > datetime('now', ?2)),
+                    file, line, symbol
              FROM agent_presence WHERE workspace_id = ?1
              ORDER BY last_seen_at DESC, agent",
         )
@@ -796,6 +906,9 @@ pub fn presence_snapshot(
                     last_seen_at: r.get(3)?,
                     online: r.get::<_, i64>(4)? != 0,
                     claims: Vec::new(),
+                    file: r.get(5)?,
+                    line: r.get(6)?,
+                    symbol: r.get(7)?,
                 })
             },
         )
@@ -977,7 +1090,7 @@ pub fn create_request(
     )
     .map_err(|e| CoreError::Storage(e.to_string()))?;
     // Asking is presence-worthy: heartbeat as 'asking'.
-    heartbeat(conn, workspace_id, from_agent, None, Some("asking"))?;
+    heartbeat(conn, workspace_id, from_agent, None, Some("asking"), None, None, None)?;
     request_row(conn, &id)?
         .ok_or_else(|| CoreError::Internal("request vanished after insert".into()))
 }

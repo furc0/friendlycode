@@ -706,6 +706,31 @@ pub struct AgentPresence {
     pub online: bool,
     /// Non-expired claims held by this agent.
     pub claims: Vec<AgentClaim>,
+    /// Where the agent works right now: workspace-relative file (migration 0009).
+    #[serde(default)]
+    pub file: Option<String>,
+    /// Line inside `file` (optional).
+    #[serde(default)]
+    pub line: Option<i64>,
+    /// Symbol inside `file` (optional, free-form).
+    #[serde(default)]
+    pub symbol: Option<String>,
+}
+
+/// One entry of an agent's activity journal (migration 0009): what it did,
+/// to which file, when. Append-only, capped per agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentActivity {
+    pub id: i64,
+    pub agent: String,
+    /// Short action label: "claim" | "release" | "edit" | "read" | "note" | "ask" | ...
+    pub action: String,
+    /// Workspace-relative path the action touched (optional).
+    pub path: Option<String>,
+    pub line: Option<i64>,
+    /// Free-form detail the agent gives.
+    pub note: Option<String>,
+    pub at: String,
 }
 
 /// A claim on one workspace-relative file path.

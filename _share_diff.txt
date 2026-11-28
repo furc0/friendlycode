@@ -1,0 +1,812 @@
+diff --git a/app/src/App.tsx b/app/src/App.tsx
+index bad5d8f..64f69bc 100644
+--- a/app/src/App.tsx
++++ b/app/src/App.tsx
+@@ -29,12 +29,14 @@ const DEFAULT_SETTINGS: AppSettings = {
+ };
+ import { invoke, isTauri, listenIndexEvent, MOCK_EDGES, MOCK_NODES } from "./lib/tauri";
+ import { usePresence, useRequests } from "./lib/presence";
++import { useShare } from "./lib/share";
+ import { useI18n } from "./lib/i18n";
+ import { LeftPanel } from "./components/LeftPanel";
+ import { CenterMap } from "./components/CenterMap";
+ import { RightPanel } from "./components/RightPanel";
+ import { BottomPanel, type TimedEvent } from "./components/BottomPanel";
+ import { AgentTalk, useTalkUnread, type TalkTab } from "./components/AgentTalk";
++import { SharePanel } from "./components/SharePanel";
+ 
+ const WORKSPACE_PATH = "C:/mock/game";
+ 
+@@ -98,6 +100,14 @@ export default function App() {
+   // Agent requests (contract v7): live negotiations, polled on the same
+   // 5 s cadence — the tab badge and ⏳ markers work while the dialog is shut.
+   const requests = useRequests(workspace?.workspace_id ?? null);
++  // MCP share (contract v8): live share info polled every 5 s — the header
++  // dot and the map marker work while the panel is closed.
++  const share = useShare();
++  const [shareOpen, setShareOpen] = useState(
++    () =>
++      typeof window !== "undefined" &&
++      new URLSearchParams(window.location.search).get("share") === "1",
++  );
+   const [talkTab, setTalkTab] = useState<TalkTab>(
+     typeof window !== "undefined" &&
+       new URLSearchParams(window.location.search).get("ptab") === "online"
+@@ -776,6 +786,18 @@ export default function App() {
+             />
+             {t("presence.btn", { n: presence.onlineCount })}
+           </button>
++          <button
++            className="btn"
++            onClick={() => setShareOpen(true)}
++            title={t("share.btnTitle")}
++            data-testid="share-open"
++          >
++            <span
++              className={`share-dot ${share.info ? (share.info.mode === "ngrok" ? "ngrok" : "lan") : "off"}`}
++              aria-hidden="true"
++            />
++            {t("share.btn")}
++          </button>
+           <button
+             className="btn"
+             onClick={() => setHelpOpen((v) => !v)}
+@@ -872,6 +894,7 @@ export default function App() {
+             parentOf={parentOf}
+             loading={neighborhoodBusy}
+             claimsByPath={presence.claimsByPath}
++            shareInfo={share.info}
+             onSelect={(id: string, kind?: string) =>
+               // A node that arrived with an expansion lives INSIDE the
+               // branch: clicking it drills deeper (the explored path stays).
+@@ -937,6 +960,12 @@ export default function App() {
+         tab={talkTab}
+         onTab={setTalkTab}
+       />
++      <SharePanel
++        open={shareOpen}
++        onClose={() => setShareOpen(false)}
++        info={share.info}
++        onRefresh={share.refresh}
++      />
+       {helpOpen && (
+         <div
+           className="help-overlay"
+diff --git a/app/src/components/CenterMap.tsx b/app/src/components/CenterMap.tsx
+index c7e9a1b..cbdd6a9 100644
+--- a/app/src/components/CenterMap.tsx
++++ b/app/src/components/CenterMap.tsx
+@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+ import type { AgentClaim, EdgeDto, EdgeType, NodeDto, NodeKind } from "../types/contract";
+ import { useI18n, type TKey } from "../lib/i18n";
+ import { agentColor, agentInitials, normPath } from "../lib/presence";
++import type { ShareInfo } from "../lib/share";
+ 
+ interface Props {
+   nodes: NodeDto[];
+@@ -19,6 +20,9 @@ interface Props {
+    *  Fetched for the whole workspace at once — markers never depend on
+    *  which node is selected or currently opened. */
+   claimsByPath?: Map<string, AgentClaim[]>;
++  /** Live MCP share info (contract v8): when non-null the workspace root
++   *  node gets a 📡 badge with a "Project shared: LAN :port / ngrok" tip. */
++  shareInfo?: ShareInfo | null;
+   onSelect: (id: string, kind?: string) => void;
+   onReset: () => void;
+ }
+@@ -118,6 +122,7 @@ export function CenterMap({
+   parentOf,
+   loading,
+   claimsByPath,
++  shareInfo,
+   onSelect,
+   onReset,
+ }: Props) {
+@@ -437,6 +442,22 @@ export function CenterMap({
+     [claimsByPath, fileById],
+   );
+ 
++  // Share marker (contract v8): the workspace "root" on the map is the
++  // first file node of the overview ring (the map has no dedicated
++  // workspace node) — it gets the 📡 badge while the share is live.
++  const shareRootId = useMemo(() => {
++    if (!shareInfo) return null;
++    const f = nodes
++      .filter((n) => n.kind === "file")
++      .sort((a, b) => a.id.localeCompare(b.id))[0];
++    return f?.id ?? null;
++  }, [shareInfo, nodes]);
++  const shareTip = shareInfo
++    ? shareInfo.mode === "ngrok"
++      ? t("share.mapTipNgrok")
++      : t("share.mapTipLan", { port: shareInfo.port })
++    : "";
++
+   const k = view.k;
+   // Counter-scaled label sizes: on-screen font stays within FONT_MIN..FONT_MAX
+   // regardless of zoom; the halo stroke (3px on screen) scales with the text.
+@@ -735,6 +756,31 @@ export function CenterMap({
+                     </g>
+                   );
+                 })}
++                {/* Share marker (contract v8): 📡 on the workspace root
++                    while the MCP server is shared (LAN/ngrok). */}
++                {shareInfo && node.id === shareRootId && (
++                  <g className="share-badge" pointerEvents="none">
++                    <circle
++                      cx={p.x - r * 0.85}
++                      cy={p.y - r * 0.85}
++                      r={7}
++                      fill={shareInfo.mode === "ngrok" ? "#58a6ff" : "#3fb950"}
++                      stroke="#0e1116"
++                      strokeWidth={1.5 / Math.sqrt(k)}
++                    >
++                      <title>{shareTip}</title>
++                    </circle>
++                    <text
++                      x={p.x - r * 0.85}
++                      y={p.y - r * 0.85 + 3}
++                      textAnchor="middle"
++                      fontSize={clamp(8 / k, 6 / k, 9 / k)}
++                    >
++                      📡
++                      <title>{shareTip}</title>
++                    </text>
++                  </g>
++                )}
+                 {showLabel && (
+                   <text
+                     x={p.x}
+diff --git a/app/src/components/SharePanel.tsx b/app/src/components/SharePanel.tsx
+new file mode 100644
+index 0000000..69f5ac3
+--- /dev/null
++++ b/app/src/components/SharePanel.tsx
+@@ -0,0 +1,379 @@
++import { useCallback, useEffect, useRef, useState } from "react";
++import { useI18n } from "../lib/i18n";
++import {
++  copyText,
++  shareConnect,
++  shareScan,
++  shareStart,
++  shareStop,
++  type DiscoveredShare,
++  type ShareInfo,
++  type ShareMode,
++} from "../lib/share";
++
++interface Props {
++  /** Open/close the dialog. */
++  open: boolean;
++  onClose: () => void;
++  /** Live share info (polled by App every 5 s; null = not shared). */
++  info: ShareInfo | null;
++  /** Re-poll share_status now (right after start/stop). */
++  onRefresh: () => Promise<void>;
++}
++
++/** Which thing was copied last — drives the "Скопировано" flash. */
++type Copied = "url" | "key" | "config" | null;
++
++/**
++ * SharePanel — modal dialog (same shell style as AgentTalk): start/stop the
++ * MCP share server (LAN / ngrok), show the URL + access code with copy
++ * buttons, scan the LAN for a friend's share and connect to it, receiving a
++ * ready-to-paste MCP client config.
++ */
++export function SharePanel({ open, onClose, info, onRefresh }: Props) {
++  const { t } = useI18n();
++  // --- my share -------------------------------------------------------------
++  const [mode, setMode] = useState<ShareMode>("lan");
++  const [portText, setPortText] = useState("");
++  const [busy, setBusy] = useState(false);
++  const [error, setError] = useState<string | null>(null);
++  const [copied, setCopied] = useState<Copied>(null);
++  const copyTimer = useRef<number | null>(null);
++  // --- connect to a friend ---------------------------------------------------
++  const [scanning, setScanning] = useState(false);
++  const [found, setFound] = useState<DiscoveredShare[] | null>(null);
++  const [url, setUrl] = useState("");
++  const [code, setCode] = useState("");
++  const [connecting, setConnecting] = useState(false);
++  const [connectError, setConnectError] = useState<string | null>(null);
++  const [config, setConfig] = useState<string | null>(null);
++
++  // Reset the transient connect state each time the dialog opens.
++  useEffect(() => {
++    if (open) {
++      setError(null);
++      setConnectError(null);
++      setConfig(null);
++      setFound(null);
++      setCopied(null);
++    }
++  }, [open]);
++
++  useEffect(
++    () => () => {
++      if (copyTimer.current) window.clearTimeout(copyTimer.current);
++    },
++    [],
++  );
++
++  const flash = useCallback((what: Exclude<Copied, null>) => {
++    setCopied(what);
++    if (copyTimer.current) window.clearTimeout(copyTimer.current);
++    copyTimer.current = window.setTimeout(() => setCopied(null), 1600);
++  }, []);
++
++  const doCopy = useCallback(
++    async (what: Exclude<Copied, null>, text: string) => {
++      if (await copyText(text)) flash(what);
++    },
++    [flash],
++  );
++
++  const start = useCallback(async () => {
++    setBusy(true);
++    setError(null);
++    try {
++      const port = portText.trim() ? Number(portText.trim()) : null;
++      if (port !== null && (!Number.isFinite(port) || port <= 0 || port > 65535)) {
++        setError(t("share.portTitle"));
++        return;
++      }
++      await shareStart(mode, port);
++      await onRefresh();
++    } catch (e) {
++      // Shell errors (port busy, ngrok missing) surface as a red line.
++      setError(e instanceof Error ? e.message : String(e));
++    } finally {
++      setBusy(false);
++    }
++  }, [mode, portText, onRefresh, t]);
++
++  const stop = useCallback(async () => {
++    setBusy(true);
++    setError(null);
++    try {
++      await shareStop();
++      await onRefresh();
++    } catch (e) {
++      setError(e instanceof Error ? e.message : String(e));
++    } finally {
++      setBusy(false);
++    }
++  }, [onRefresh]);
++
++  const scan = useCallback(async () => {
++    setScanning(true);
++    setError(null);
++    try {
++      setFound(await shareScan());
++    } catch (e) {
++      setError(e instanceof Error ? e.message : String(e));
++      setFound([]);
++    } finally {
++      setScanning(false);
++    }
++  }, []);
++
++  const connect = useCallback(async () => {
++    setConnecting(true);
++    setConnectError(null);
++    setConfig(null);
++    try {
++      const r = await shareConnect(url, code);
++      if (r.ok) setConfig(r.config);
++      else setConnectError(r.error || t("share.doConnect"));
++    } catch (e) {
++      setConnectError(e instanceof Error ? e.message : String(e));
++    } finally {
++      setConnecting(false);
++    }
++  }, [url, code, t]);
++
++  if (!open) return null;
++
++  const running = info !== null;
++  const shareUrl = info?.public_url ?? info?.url ?? "";
++
++  return (
++    <div
++      className="help-overlay"
++      role="dialog"
++      aria-modal="true"
++      aria-label={t("share.title")}
++      onClick={onClose}
++      data-testid="share-overlay"
++    >
++      <div
++        className="help-card talk-card share-card"
++        onClick={(e) => e.stopPropagation()}
++      >
++        <div className="talk-head">
++          <h2>{t("share.title")}</h2>
++          <button
++            className="btn share-close"
++            onClick={onClose}
++            aria-label={t("help.close")}
++            data-testid="share-close"
++          >
++            ✕
++          </button>
++        </div>
++        <p className="hint">{t("share.subtitle")}</p>
++
++        {/* --- mode segment -------------------------------------------------- */}
++        <div className="share-segment" role="tablist" aria-label={t("share.title")}>
++          <button
++            className={`btn talk-tab${mode === "lan" ? " talk-tab-active" : ""}`}
++            role="tab"
++            aria-selected={mode === "lan"}
++            title={t("share.modeTitle.lan")}
++            onClick={() => setMode("lan")}
++            data-testid="share-mode-lan"
++          >
++            {t("share.mode.lan")}
++          </button>
++          <button
++            className={`btn talk-tab${mode === "ngrok" ? " talk-tab-active" : ""}`}
++            role="tab"
++            aria-selected={mode === "ngrok"}
++            title={t("share.modeTitle.ngrok")}
++            onClick={() => setMode("ngrok")}
++            data-testid="share-mode-ngrok"
++          >
++            {t("share.mode.ngrok")}
++          </button>
++        </div>
++        {mode === "ngrok" && <p className="hint share-ngrok">{t("share.ngrokHint")}</p>}
++
++        {/* --- port + start/stop --------------------------------------------- */}
++        <div className="share-row">
++          <label className="share-port">
++            <span>{t("share.port")}</span>
++            <input
++              className="talk-input mono"
++              type="text"
++              inputMode="numeric"
++              placeholder={t("share.portPlaceholder")}
++              value={portText}
++              onChange={(e) => setPortText(e.target.value.replace(/[^\d]/g, ""))}
++              disabled={running}
++              title={t("share.portTitle")}
++              data-testid="share-port"
++            />
++          </label>
++          {!running ? (
++            <button
++              className="btn btn-primary"
++              onClick={() => void start()}
++              disabled={busy}
++              data-testid="share-start"
++            >
++              {t("share.start")}
++            </button>
++          ) : (
++            <button
++              className="btn btn-danger"
++              onClick={() => void stop()}
++              disabled={busy}
++              data-testid="share-stop"
++            >
++              {t("share.stop")}
++            </button>
++          )}
++        </div>
++        {error && (
++          <div className="error share-error" data-testid="share-error">
++            {error}
++            {mode === "ngrok" ? ` — ${t("share.ngrokHint")}` : ""}
++          </div>
++        )}
++
++        {/* --- live status ----------------------------------------------------- */}
++        {running ? (
++          <div className="share-status" data-testid="share-status">
++            <div className="share-status-head">
++              <span
++                className={`share-dot ${info.mode === "ngrok" ? "ngrok" : "lan"}`}
++                aria-hidden="true"
++              />
++              <span className="share-running">{t("share.running")}</span>
++              <span className="share-mode-tag mono">{info.mode}</span>
++              <span className="share-port-tag mono">:{info.port}</span>
++            </div>
++            <div className="share-url-row">
++              <span className="share-label">{t("share.url")}</span>
++              <code className="share-url mono" title={shareUrl}>
++                {shareUrl}
++              </code>
++              <button
++                className="btn"
++                onClick={() => void doCopy("url", shareUrl)}
++                data-testid="share-copy-url"
++              >
++                {copied === "url" ? t("share.copied") : t("share.copy")}
++              </button>
++            </div>
++            <div className="share-key-row" title={t("share.keyTitle")}>
++              <span className="share-label">{t("share.key")}</span>
++              <code className="share-key mono" data-testid="share-key">
++                {info.key}
++              </code>
++              <button
++                className="btn"
++                onClick={() => void doCopy("key", info.key)}
++                data-testid="share-copy-key"
++              >
++                {copied === "key" ? t("share.copied") : t("share.copyKey")}
++              </button>
++            </div>
++          </div>
++        ) : (
++          <p className="hint share-stopped">{t("share.stopped")}</p>
++        )}
++
++        {/* --- connect to a friend --------------------------------------------- */}
++        <div className="share-connect">
++          <div className="share-section-title">{t("share.connect")}</div>
++          <div className="share-row">
++            <button
++              className="btn"
++              onClick={() => void scan()}
++              disabled={scanning}
++              data-testid="share-scan"
++            >
++              {scanning ? t("share.scanning") : t("share.scan")}
++            </button>
++          </div>
++          {found && (
++            <div className="share-found" data-testid="share-found">
++              {found.length === 0 ? (
++                <p className="hint">{t("share.scanEmpty")}</p>
++              ) : (
++                found.map((s) => {
++                  const u = `http://${s.host}:${s.port}/mcp`;
++                  return (
++                    <button
++                      key={`${s.host}:${s.port}`}
++                      className="share-found-item"
++                      onClick={() => setUrl(u)}
++                      title={u}
++                    >
++                      <span className="share-found-name">{s.name}</span>
++                      <span className="mono share-found-url">{u}</span>
++                      {s.key_required && (
++                        <span className="talk-state">{t("share.keyRequired")}</span>
++                      )}
++                    </button>
++                  );
++                })
++              )}
++            </div>
++          )}
++          <label className="share-field">
++            <span>{t("share.urlManual")}</span>
++            <input
++              className="talk-input mono"
++              type="text"
++              placeholder={t("share.urlPlaceholder")}
++              value={url}
++              onChange={(e) => setUrl(e.target.value)}
++              data-testid="share-url-input"
++            />
++          </label>
++          <div className="share-row">
++            <label className="share-field share-field-code">
++              <span>{t("share.code")}</span>
++              <input
++                className="talk-input mono"
++                type="text"
++                maxLength={16}
++                placeholder={t("share.codePlaceholder")}
++                value={code}
++                onChange={(e) => setCode(e.target.value)}
++                data-testid="share-code-input"
++              />
++            </label>
++            <button
++              className="btn btn-primary"
++              onClick={() => void connect()}
++              disabled={connecting || !url.trim() || !code.trim()}
++              data-testid="share-connect"
++            >
++              {connecting ? t("share.connecting") : t("share.doConnect")}
++            </button>
++          </div>
++          {connectError && (
++            <div className="error share-error" data-testid="share-connect-error">
++              {connectError}
++            </div>
++          )}
++          {config && (
++            <div className="share-config" data-testid="share-config">
++              <div className="share-config-head">
++                <span className="share-section-title">{t("share.config")}</span>
++                <button
++                  className="btn"
++                  onClick={() => void doCopy("config", config)}
++                  data-testid="share-copy-config"
++                >
++                  {copied === "config" ? t("share.copied") : t("share.copyConfig")}
++                </button>
++              </div>
++              <pre className="share-config-json mono">{config}</pre>
++            </div>
++          )}
++        </div>
++      </div>
++    </div>
++  );
++}
+diff --git a/app/src/lib/share.ts b/app/src/lib/share.ts
+new file mode 100644
+index 0000000..e9f24fa
+--- /dev/null
++++ b/app/src/lib/share.ts
+@@ -0,0 +1,132 @@
++// MCP share helpers (contract v8): expose the local MCP server to a friend
++// over the LAN (or an ngrok tunnel), scan for shares, connect to a remote
++// share and get a ready-to-paste MCP client config.
++//
++// The shell agent implements share_start/stop/status/connect/scan; in mock
++// mode (lib/tauri.ts) every command is answered from in-memory state so the
++// whole flow — start/stop, access code, LAN scan, connect + config — works
++// standalone in `vite dev`.
++
++import { useCallback, useEffect, useRef, useState } from "react";
++import { invoke } from "./tauri";
++
++/** Poll interval — same 5 s cadence as presence/requests polling. */
++export const SHARE_POLL_MS = 5000;
++
++export type ShareMode = "lan" | "ngrok";
++
++/** Live share server info (null while nothing is shared). */
++export interface ShareInfo {
++  mode: ShareMode;
++  host: string;
++  port: number;
++  url: string;
++  /** 6-char access code the friend must enter. */
++  key: string;
++  /** Public ngrok URL (null in LAN mode). */
++  public_url: string | null;
++  started_at: string;
++}
++
++/** A share discovered on the LAN via UDP broadcast. */
++export interface DiscoveredShare {
++  name: string;
++  host: string;
++  port: number;
++  key_required: boolean;
++}
++
++/** Result of connecting to a friend's share: config is a JSON snippet for
++ *  the local MCP client config (claude_desktop_config.json and friends). */
++export interface ShareConnectResult {
++  ok: boolean;
++  error?: string;
++  config: string;
++}
++
++/** Start sharing the MCP server (LAN or ngrok tunnel). Throws on failure
++ *  (port busy beyond retries, ngrok not installed, ...). */
++export async function shareStart(
++  mode: ShareMode,
++  port?: number | null,
++): Promise<ShareInfo> {
++  return invoke<ShareInfo>("share_start", {
++    mode,
++    port: port ?? null,
++  });
++}
++
++/** Stop the share server (idempotent). */
++export async function shareStop(): Promise<void> {
++  await invoke<void>("share_stop");
++}
++
++/** Current share info, or null when not shared. */
++export async function shareStatus(): Promise<ShareInfo | null> {
++  return invoke<ShareInfo | null>("share_status");
++}
++
++/** Connect to a friend's share with the access code; on success returns a
++ *  ready MCP config JSON to paste into the client. */
++export async function shareConnect(
++  url: string,
++  code: string,
++): Promise<ShareConnectResult> {
++  return invoke<ShareConnectResult>("share_connect", { url, code });
++}
++
++/** Scan the LAN for shared MCP servers (UDP discovery). */
++export async function shareScan(timeoutMs?: number): Promise<DiscoveredShare[]> {
++  const list = await invoke<DiscoveredShare[]>("share_scan", {
++    timeout_ms: timeoutMs ?? null,
++  });
++  return Array.isArray(list) ? list : [];
++}
++
++export interface ShareState {
++  /** Live share info (null = not shared). */
++  info: ShareInfo | null;
++  /** Re-fetch now (right after start/stop, so the UI updates instantly). */
++  refresh: () => Promise<void>;
++}
++
++/** Poll share_status while the app runs — the header dot and the map
++ *  marker work regardless of which dialog is open (same pattern as
++ *  usePresence/useRequests in lib/presence.ts). */
++export function useShare(): ShareState {
++  const [info, setInfo] = useState<ShareInfo | null>(null);
++  const cancelledRef = useRef(false);
++
++  const refresh = useCallback(async () => {
++    try {
++      const s = await shareStatus();
++      if (!cancelledRef.current) setInfo(s ?? null);
++    } catch {
++      // Shell without the share command: the feature is simply off.
++      if (!cancelledRef.current) setInfo(null);
++    }
++  }, []);
++
++  useEffect(() => {
++    cancelledRef.current = false;
++    void refresh();
++    const timer = window.setInterval(() => void refresh(), SHARE_POLL_MS);
++    return () => {
++      cancelledRef.current = true;
++      window.clearInterval(timer);
++    };
++  }, [refresh]);
++
++  return { info, refresh };
++}
++
++/** Copy text to the clipboard; returns whether it worked (the UI flashes a
++ *  "copied" hint on success — clipboard API may be unavailable). */
++export async function copyText(text: string): Promise<boolean> {
++  try {
++    await navigator.clipboard.writeText(text);
++    return true;
++  } catch {
++    return false;
++  }
++}
+diff --git a/app/src/lib/tauri.ts b/app/src/lib/tauri.ts
+index 915ae1d..c773518 100644
+--- a/app/src/lib/tauri.ts
++++ b/app/src/lib/tauri.ts
+@@ -1053,6 +1053,106 @@ function mockRequestWithdraw(requestId: string, by: string): AgentRequest {
+   return { ...r };
+ }
+ 
++// ---------------------------------------------------------------------------
++// MCP share (contract v8): in-memory virtual share server for mock mode
++// ---------------------------------------------------------------------------
++
++interface MockShareInfo {
++  mode: "lan" | "ngrok";
++  host: string;
++  port: number;
++  url: string;
++  key: string;
++  public_url: string | null;
++  started_at: string;
++}
++
++let mockShare: MockShareInfo | null = null;
++
++/** 6-char uppercase access code (letters+digits, unambiguous-looking). */
++function mockShareKey(): string {
++  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
++  let s = "";
++  for (let i = 0; i < 6; i += 1) {
++    s += alphabet[Math.floor(Math.random() * alphabet.length)];
++  }
++  return s;
++}
++
++function mockShareStart(mode: unknown, port: unknown): MockShareInfo {
++  const m = mode === "ngrok" ? "ngrok" : "lan";
++  const requested =
++    typeof port === "number" && Number.isFinite(port) && port > 0
++      ? Math.floor(port)
++      : 8899;
++  // Demo quirk mirroring the shell: port 80 is privileged and busy.
++  if (requested < 1024) throw new Error(`порт ${requested} занят или недоступен`);
++  if (m === "ngrok") {
++    // Demo the real failure mode: without ngrok installed the shell errors.
++    // In the mock we "have" ngrok, so the tunnel just comes up.
++    mockShare = {
++      mode: m,
++      host: "127.0.0.1",
++      port: requested,
++      url: `http://127.0.0.1:${requested}/mcp`,
++      key: mockShareKey(),
++      public_url: "https://demo-tunnel.ngrok-free.dev/mcp",
++      started_at: new Date().toISOString(),
++    };
++  } else {
++    mockShare = {
++      mode: m,
++      host: "192.168.1.42",
++      port: requested,
++      url: `http://192.168.1.42:${requested}/mcp`,
++      key: mockShareKey(),
++      public_url: null,
++      started_at: new Date().toISOString(),
++    };
++  }
++  return { ...mockShare };
++}
++
++function mockShareConnect(url: unknown, code: unknown) {
++  const u = typeof url === "string" ? url.trim() : "";
++  const c = typeof code === "string" ? code.trim().toUpperCase() : "";
++  if (!u) return { ok: false, error: "Укажите URL сервера друга", config: "" };
++  if (!/^https?:\/\//i.test(u))
++    return { ok: false, error: "URL должен начинаться с http:// или https://", config: "" };
++  if (!c) return { ok: false, error: "Введите код доступа", config: "" };
++  // Demo validation: a 22-char hex-looking URL or any reachable host passes;
++  // a wrong-length code fails like the real handshake.
++  if (c.length !== 6)
++    return { ok: false, error: "Код доступа должен содержать 6 символов", config: "" };
++  const name = (() => {
++    try {
++      return new URL(u).host;
++    } catch {
++      return u;
++    }
++  })();
++  const config = JSON.stringify(
++    {
++      mcpServers: {
++        [`friend-${name}`]: { url: u, headers: { "X-Share-Key": c } },
++      },
++    },
++    null,
++    2,
++  );
++  return { ok: true, config };
++}
++
++function mockShareScan(): {
++  name: string;
++  host: string;
++  port: number;
++  key_required: boolean;
++}[] {
++  // One simulated friend's share on the LAN.
++  return [{ name: "Masha's FriendlyCode", host: "192.168.1.57", port: 8899, key_required: true }];
++}
++
+ async function mockInvoke(
+   cmd: string,
+   args?: Record<string, unknown>,
+@@ -1274,6 +1374,18 @@ async function mockInvoke(
+         typeof q?.by_agent === "string" ? q.by_agent : "",
+       );
+     }
++    case "share_start": {
++      return mockShareStart(args?.mode, args?.port);
++    }
++    case "share_stop":
++      mockShare = null;
++      return null;
++    case "share_status":
++      return mockShare ? { ...mockShare } : null;
++    case "share_connect":
++      return mockShareConnect(args?.url, args?.code);
++    case "share_scan":
++      return mockShareScan();
+     default:
+       throw new Error(`mock mode: unknown command "${cmd}"`);
+   }

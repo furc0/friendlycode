@@ -28,13 +28,15 @@ const DEFAULT_SETTINGS: AppSettings = {
   auto_refresh: true,
 };
 import { invoke, isTauri, listenIndexEvent, MOCK_EDGES, MOCK_NODES } from "./lib/tauri";
-import { usePresence, useRequests } from "./lib/presence";
+import { usePresence, useActivity, useRequests } from "./lib/presence";
+import { useShare } from "./lib/share";
 import { useI18n } from "./lib/i18n";
 import { LeftPanel } from "./components/LeftPanel";
 import { CenterMap } from "./components/CenterMap";
 import { RightPanel } from "./components/RightPanel";
 import { BottomPanel, type TimedEvent } from "./components/BottomPanel";
 import { AgentTalk, useTalkUnread, type TalkTab } from "./components/AgentTalk";
+import { SharePanel } from "./components/SharePanel";
 
 const WORKSPACE_PATH = "C:/mock/game";
 
@@ -95,9 +97,18 @@ export default function App() {
   // Polled for the whole workspace (5 s) — map markers and the header
   // indicator work regardless of the selected node or the dialog state.
   const presence = usePresence(workspace?.workspace_id ?? null);
+  const activity = useActivity(workspace?.workspace_id ?? null);
   // Agent requests (contract v7): live negotiations, polled on the same
   // 5 s cadence — the tab badge and ⏳ markers work while the dialog is shut.
   const requests = useRequests(workspace?.workspace_id ?? null);
+  // MCP share (contract v8): live share info polled every 5 s — the header
+  // dot and the map marker work while the panel is closed.
+  const share = useShare();
+  const [shareOpen, setShareOpen] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("share") === "1",
+  );
   const [talkTab, setTalkTab] = useState<TalkTab>(
     typeof window !== "undefined" &&
       new URLSearchParams(window.location.search).get("ptab") === "online"
@@ -778,6 +789,18 @@ export default function App() {
           </button>
           <button
             className="btn"
+            onClick={() => setShareOpen(true)}
+            title={t("share.btnTitle")}
+            data-testid="share-open"
+          >
+            <span
+              className={`share-dot ${share.info ? (share.info.mode === "ngrok" ? "ngrok" : "lan") : "off"}`}
+              aria-hidden="true"
+            />
+            {t("share.btn")}
+          </button>
+          <button
+            className="btn"
             onClick={() => setHelpOpen((v) => !v)}
             title={t("header.helpTitle")}
             aria-pressed={helpOpen}
@@ -872,6 +895,7 @@ export default function App() {
             parentOf={parentOf}
             loading={neighborhoodBusy}
             claimsByPath={presence.claimsByPath}
+            shareInfo={share.info}
             onSelect={(id: string, kind?: string) =>
               // A node that arrived with an expansion lives INSIDE the
               // branch: clicking it drills deeper (the explored path stays).
@@ -933,9 +957,16 @@ export default function App() {
           selectedId ? nodes.find((n) => n.id === selectedId)?.qualified_name ?? null : null
         }
         presence={presence}
+        activity={activity}
         requests={requests}
         tab={talkTab}
         onTab={setTalkTab}
+      />
+      <SharePanel
+        open={shareOpen}
+        onClose={() => setShareOpen(false)}
+        info={share.info}
+        onRefresh={share.refresh}
       />
       {helpOpen && (
         <div
