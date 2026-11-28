@@ -30,13 +30,14 @@ const DEFAULT_SETTINGS: AppSettings = {
 import { invoke, isTauri, listenIndexEvent, MOCK_EDGES, MOCK_NODES } from "./lib/tauri";
 import { usePresence, useActivity, useRequests } from "./lib/presence";
 import { useShare } from "./lib/share";
+import { useSync } from "./lib/sync";
 import { useI18n } from "./lib/i18n";
 import { LeftPanel } from "./components/LeftPanel";
 import { CenterMap } from "./components/CenterMap";
 import { RightPanel } from "./components/RightPanel";
 import { BottomPanel, type TimedEvent } from "./components/BottomPanel";
 import { AgentTalk, useTalkUnread, type TalkTab } from "./components/AgentTalk";
-import { SharePanel } from "./components/SharePanel";
+import { SharePanel, type ShareTab } from "./components/SharePanel";
 
 const WORKSPACE_PATH = "C:/mock/game";
 
@@ -104,6 +105,16 @@ export default function App() {
   // MCP share (contract v8): live share info polled every 5 s — the header
   // dot and the map marker work while the panel is closed.
   const share = useShare();
+  // Peer sync (contract v9): status polled every 10 s for the header
+  // indicator (gray/green/red dot + conflicts badge). Errors are swallowed
+  // inside useSync — while the engine is missing the dot just stays gray.
+  const sync = useSync(true);
+  const [shareTab, setShareTab] = useState<ShareTab>(
+    typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("sync") === "1"
+        ? "sync"
+        : "share",
+  );
   const [shareOpen, setShareOpen] = useState(
     () =>
       typeof window !== "undefined" &&
@@ -801,6 +812,38 @@ export default function App() {
           </button>
           <button
             className="btn"
+            onClick={() => {
+              setShareTab("sync");
+              setShareOpen(true);
+            }}
+            title={
+              sync.status?.last_run_at
+                ? t("sync.indicatorTitleRun", { time: sync.status.last_run_at })
+                : t("sync.indicatorTitle")
+            }
+            data-testid="sync-indicator"
+          >
+            <span
+              className={`sync-dot ${
+                sync.status
+                  ? sync.status.last_error
+                    ? "err"
+                    : sync.status.enabled
+                      ? "ok"
+                      : "off"
+                  : "off"
+              }`}
+              aria-hidden="true"
+            />
+            {t("sync.btn")}
+            {(sync.status?.conflicts_open ?? 0) > 0 && (
+              <span className="talk-badge" data-testid="sync-indicator-badge">
+                {sync.status?.conflicts_open}
+              </span>
+            )}
+          </button>
+          <button
+            className="btn"
             onClick={() => setHelpOpen((v) => !v)}
             title={t("header.helpTitle")}
             aria-pressed={helpOpen}
@@ -965,6 +1008,9 @@ export default function App() {
       <SharePanel
         open={shareOpen}
         onClose={() => setShareOpen(false)}
+        tab={shareTab}
+        onTab={setShareTab}
+        syncConflictsBadge={sync.status?.conflicts_open ?? 0}
         info={share.info}
         onRefresh={share.refresh}
         workspaceRoot={workspace?.root ?? null}

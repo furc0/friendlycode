@@ -1960,3 +1960,106 @@ body {
   pointer-events: none;
 }
 
+/* ---------------------------------------------------------------------------
+   Peer sync (contract v9)
+   --------------------------------------------------------------------------- */
+
+/* Header/panel dot: gray = off/unknown, green = enabled & clean, red = error. */
+.sync-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin: 0 5px 0 1px;
+  vertical-align: baseline;
+  background: var(--text-dim);
+}
+
+.sync-dot.ok {
+  background: var(--green);
+  box-shadow: 0 0 6px rgba(63, 185, 80, 0.6);
+}
+
+.sync-dot.err {
+  background: var(--red);
+  box-shadow: 0 0 6px rgba(248, 81, 73, 0.7);
+  animation: share-pulse 1.6s ease-in-out infinite;
+}
+
+.sync-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sync-controls {
+  align-items: center;
+}
+
+.sync-error {
+  font-size: 12px;
+  padding: 6px 10px;
+  border-radius: 6px;
+}
+
+.sync-last-error {
+  font-size: 12px;
+  color: var(--red);
+  overflow-wrap: anywhere;
+}
+
+.sync-counters {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.sync-counter.warn {
+  color: var(--orange);
+  font-weight: 600;
+}
+
+.sync-conflicts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sync-conflict {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: var(--bg);
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+  padding: 7px 10px;
+}
+
+.sync-conflict-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 220px;
+}
+
+.sync-conflict-path {
+  font-size: 12px;
+  color: var(--accent);
+  overflow-wrap: anywhere;
+}
+
+.sync-conflict-meta,
+.sync-conflict-hashes {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.sync-conflict-actions {
+  display: flex;
+  gap: 6px;
+}
+

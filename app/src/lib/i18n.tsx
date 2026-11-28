@@ -347,6 +347,43 @@ const EN = {
   "share.agent.remotePlaceholder": "http://<this-PC-IP>:8899/mcp",
   "share.agent.hint":
     "After connecting, the agent calls fc_join and immediately sees all agents, threads and history.",
+
+  // Top-level SharePanel tabs (sharing vs peer sync)
+  "share.tabs": "Sharing and sync",
+  "share.tab.share": "MCP sharing",
+  "share.tab.sync": "Sync",
+
+  // Peer sync (contract v9)
+  "sync.btn": "Sync",
+  "sync.indicatorTitle": "Peer sync: status unknown",
+  "sync.indicatorTitleRun": "Peer sync, last run: {time}",
+  "sync.subtitle":
+    "Synchronize threads, notes and files with a friend's FriendlyCode over their shared URL.",
+  "sync.engineUnavailable":
+    "Sync engine unavailable: the sync commands are not in this build yet.",
+  "sync.peerUrl": "Peer URL",
+  "sync.peerUrlPlaceholder": "https://their-tunnel.ngrok-free.dev/mcp",
+  "sync.peerKey": "Peer code",
+  "sync.peerKeyPlaceholder": "access code",
+  "sync.selfName": "My name",
+  "sync.selfNamePlaceholder": "how the peer sees you",
+  "sync.enable": "Sync enabled",
+  "sync.save": "Save",
+  "sync.saved": "Saved",
+  "sync.now": "Sync now",
+  "sync.running": "Syncing…",
+  "sync.on": "Enabled",
+  "sync.off": "Disabled",
+  "sync.lastRun": "last run: {time}",
+  "sync.pull": "Pull (threads/messages/notes/files)",
+  "sync.pullTitle": "Pulled from the peer on the last run",
+  "sync.push": "Push (files/notes)",
+  "sync.pushTitle": "Pushed to the peer on the last run",
+  "sync.conflicts": "Conflicts",
+  "sync.noConflicts": "No open conflicts.",
+  "sync.origin": "origin",
+  "sync.mine": "My version",
+  "sync.theirs": "Their version",
 } as const;
 
 export type TKey = keyof typeof EN;
@@ -660,6 +697,43 @@ const RU: Record<TKey, string> = {
   "share.agent.remotePlaceholder": "http://<IP-этого-ПК>:8899/mcp",
   "share.agent.hint":
     "Агент после подключения вызывает fc_join — и сразу видит всех агентов, треды и историю.",
+
+  // Верхние вкладки SharePanel (шаринг vs пиринговая синхронизация)
+  "share.tabs": "Шаринг и синхронизация",
+  "share.tab.share": "MCP-шаринг",
+  "share.tab.sync": "Синхронизация",
+
+  // Пиринговая синхронизация (contract v9)
+  "sync.btn": "Синхро",
+  "sync.indicatorTitle": "Пиринговая синхронизация: статус неизвестен",
+  "sync.indicatorTitleRun": "Пиринговая синхронизация, последний прогон: {time}",
+  "sync.subtitle":
+    "Синхронизация тредов, заметок и файлов с FriendlyCode друга по его расшаренному URL.",
+  "sync.engineUnavailable":
+    "Движок синхронизации недоступен: команды sync ещё не в этой сборке.",
+  "sync.peerUrl": "URL пира",
+  "sync.peerUrlPlaceholder": "https://туннель-друга.ngrok-free.dev/mcp",
+  "sync.peerKey": "Код-пароль пира",
+  "sync.peerKeyPlaceholder": "код доступа",
+  "sync.selfName": "Моё имя",
+  "sync.selfNamePlaceholder": "как вас увидит пир",
+  "sync.enable": "Синхронизация включена",
+  "sync.save": "Сохранить",
+  "sync.saved": "Сохранено",
+  "sync.now": "Синхронизировать сейчас",
+  "sync.running": "Синхронизируем…",
+  "sync.on": "Включено",
+  "sync.off": "Выключено",
+  "sync.lastRun": "последний прогон: {time}",
+  "sync.pull": "Pull (треды/сообщ./заметки/файлы)",
+  "sync.pullTitle": "Получено от пира за последний прогон",
+  "sync.push": "Push (файлы/заметки)",
+  "sync.pushTitle": "Отправлено пиру за последний прогон",
+  "sync.conflicts": "Конфликты",
+  "sync.noConflicts": "Открытых конфликтов нет.",
+  "sync.origin": "источник",
+  "sync.mine": "Моя версия",
+  "sync.theirs": "Его версия",
 };
 
 const DICT: Record<Lang, Record<TKey, string>> = { en: EN, ru: RU };

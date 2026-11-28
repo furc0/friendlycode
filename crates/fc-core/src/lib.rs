@@ -19,6 +19,7 @@ pub mod ignore;
 pub mod index;
 pub mod lang;
 pub mod storage;
+pub mod sync;
 pub mod workspace;
 
 /// Contract/schema version negotiated between core and UI.

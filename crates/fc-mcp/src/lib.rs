@@ -12,6 +12,9 @@ use serde_json::{json, Value};
 use fc_core::commands;
 use fc_core::contract::NodeKind;
 use fc_core::storage;
+use fc_core::sync;
+use fc_core::sync::Delta;
+use fc_core::workspace::WorkspaceRoot;
 
 pub const SERVER_NAME: &str = "friendlycode";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -126,6 +129,13 @@ impl Server {
             "fc_requests_list" => self.tool_requests_list(&args),
             "fc_request_fulfill" => self.tool_request_fulfill(&args),
             "fc_request_withdraw" => self.tool_request_withdraw(&args),
+            "fc_delta_export" => self.tool_delta_export(),
+            "fc_delta_import" => self.tool_delta_import(&args),
+            "fc_file_get" => self.tool_file_get(&args),
+            "fc_file_put" => self.tool_file_put(&args),
+            "fc_sync_config" => self.tool_sync_config(&args),
+            "fc_conflicts" => self.tool_conflicts(&args),
+            "fc_conflict_resolve" => self.tool_conflict_resolve(&args),
             other => {
                 return Err(RpcError::rpc(INVALID_PARAMS, format!("unknown tool: {other}")));
             }
@@ -790,6 +800,115 @@ impl Server {
             .map_err(RpcError::from_core)?;
         serde_json::to_value(&req).map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))
     }
+
+    // ------------------------------------------------------------------
+    // Peer sync tools (fc_core::sync engine: deltas, files, config, conflicts)
+    // ------------------------------------------------------------------
+
+    /// Open the workspace root for file-level sync ops. Opened lazily per call:
+    /// the root path rarely changes and staleness is not worth a cache.
+    fn sync_root(&self) -> Result<WorkspaceRoot, RpcError> {
+        WorkspaceRoot::open(self.workspace_path()?).map_err(RpcError::from_core)
+    }
+
+    fn tool_delta_export(&self) -> Result<Value, RpcError> {
+        let ws = self.workspace_id()?.to_string();
+        // Files in the delta carry current hashes when a root is known.
+        let root = match &self.workspace_path {
+            Some(p) => WorkspaceRoot::open(p).ok(),
+            None => None,
+        };
+        let delta = sync::export_delta(&self.conn, &ws, root.as_ref())
+            .map_err(RpcError::from_core)?;
+        let v = serde_json::to_value(&delta).map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))?;
+        // Advance our activity cursor only after a successful export.
+        sync::note_activity_exported(&self.conn, delta.activity_cursor)
+            .map_err(RpcError::from_core)?;
+        let mut obj = v.as_object().cloned().unwrap_or_default();
+        obj.insert(
+            "how_to".into(),
+            json!("импортируй на другу через fc_delta_import; файлы из files качай fc_file_get и применяй локально file_put"),
+        );
+        Ok(Value::Object(obj))
+    }
+
+    fn tool_delta_import(&self, args: &Value) -> Result<Value, RpcError> {
+        let ws = self.workspace_id()?;
+        // Accept both shapes: {"delta": {...}} and the delta object inline.
+        let payload = args.get("delta").filter(|v| v.is_object()).unwrap_or(args);
+        let delta: Delta = serde_json::from_value(payload.clone())
+            .map_err(|e| RpcError::tool(format!("invalid delta payload: {e}")))?;
+        let rep = sync::import_delta(&self.conn, ws, &delta).map_err(RpcError::from_core)?;
+        serde_json::to_value(&rep).map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))
+    }
+
+    fn tool_file_get(&self, args: &Value) -> Result<Value, RpcError> {
+        let rel = arg_str(args, "rel_path")?;
+        let root = self.sync_root()?;
+        let snap = sync::file_snapshot(&root, &rel)
+            .map_err(|e| RpcError::tool(e.to_string()))?;
+        serde_json::to_value(&snap).map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))
+    }
+
+    fn tool_file_put(&self, args: &Value) -> Result<Value, RpcError> {
+        let rel = arg_str(args, "rel_path")?;
+        let body = match args.get("body") {
+            Some(v) if v.is_null() => String::new(),
+            Some(v) => v.as_str().map(|s| s.to_string()).ok_or_else(|| {
+                RpcError::tool("body must be a string")
+            })?,
+            None => return Err(RpcError::tool("missing required argument: body")),
+        };
+        let base = args
+            .get("base_hash")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let root = self.sync_root()?;
+        let out = sync::file_put(&self.conn, &root, &rel, base.as_deref(), &body)
+            .map_err(RpcError::from_core)?;
+        // applied=false is DATA, not an error: the caller records the mirrored
+        // conflict on its side (note_push_conflict) using local/remote hashes.
+        serde_json::to_value(&out).map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))
+    }
+
+    fn tool_sync_config(&self, args: &Value) -> Result<Value, RpcError> {
+        if let Some(set) = args.get("set").filter(|v| v.is_object()) {
+            for key in ["peer_url", "peer_key", "enabled", "self_name"] {
+                if let Some(v) = set.get(key).filter(|v| !v.is_null()) {
+                    let s = match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    sync::config_set(&self.conn, key, &s).map_err(RpcError::from_core)?;
+                }
+            }
+        }
+        let all = sync::config_all(&self.conn).map_err(RpcError::from_core)?;
+        serde_json::to_value(&all).map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))
+    }
+
+    fn tool_conflicts(&self, args: &Value) -> Result<Value, RpcError> {
+        let state = args
+            .get("state")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let rows = sync::conflicts_list(&self.conn, state.as_deref())
+            .map_err(RpcError::from_core)?;
+        Ok(json!({ "conflicts": rows }))
+    }
+
+    fn tool_conflict_resolve(&self, args: &Value) -> Result<Value, RpcError> {
+        let id = arg_i64(args, "id").ok_or_else(|| RpcError::tool("missing required argument: id"))?;
+        let choice = arg_str(args, "choice")?;
+        if choice != "mine" && choice != "theirs" {
+            return Err(RpcError::tool("choice must be \"mine\" or \"theirs\""));
+        }
+        let root = self.sync_root()?;
+        sync::conflict_resolve(&self.conn, &root, id, &choice).map_err(RpcError::from_core)?;
+        Ok(json!({ "resolved": id, "choice": choice }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -812,6 +931,10 @@ fn arg_u32(args: &Value, key: &str) -> Option<u32> {
 
 fn arg_u64(args: &Value, key: &str) -> Option<u64> {
     args.get(key).and_then(|v| v.as_u64())
+}
+
+fn arg_i64(args: &Value, key: &str) -> Option<i64> {
+    args.get(key).and_then(|v| v.as_i64())
 }
 
 fn initialize_result() -> Value {
@@ -1128,6 +1251,85 @@ pub fn tool_defs() -> Value {
                 },
                 "required": ["request_id", "by_agent"]
             }
+        },
+        {
+            "name": "fc_delta_export",
+            "description": "Peer sync: build the outgoing delta for this workspace — notes (by node canonical key), Agent Talk threads with transcripts, activity newer than the export cursor, and file metadata (rel_path+hash, bodies NOT included). Idempotent: the activity cursor advances only on a successful export. Send the JSON to the peer and import it there with fc_delta_import; fetch listed file bodies with fc_file_get and apply them locally.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "fc_delta_import",
+            "description": "Peer sync: import a delta received from a peer (the exact JSON from fc_delta_export). Idempotent LWW merge: notes re-resolve by canonical key (parked as pending when the node is not indexed here), threads/messages insert-if-absent + last-write-wins, activity deduped by hash. Returns the ImportReport (threads_new, messages_new, files_to_fetch, ...).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "delta": { "type": "object", "description": "Delta JSON from fc_delta_export (workspace_name, notes, threads, activity, files, activity_cursor). The delta object may also be passed inline without the wrapper." }
+                }
+            }
+        },
+        {
+            "name": "fc_file_get",
+            "description": "Peer sync: read one workspace file for transfer (rel_path is workspace-relative). Returns {rel_path, hash, body, mtime}. Rejects traversal paths, binaries and files over 2 MiB. Use hash as base_hash when pushing via fc_file_put.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "rel_path": { "type": "string", "description": "Workspace-relative file path" }
+                },
+                "required": ["rel_path"]
+            }
+        },
+        {
+            "name": "fc_file_put",
+            "description": "Peer sync: apply a remote file version (git-style safety). base_hash = the hash both sides agreed on (from fc_file_get at fetch time); omit for brand-new files. The receiver writes ONLY if its current file still hashes to base_hash. On divergence nothing is overwritten: the result is DATA {applied:false, local_hash, remote_hash, detail:\"conflict\"} — record the mirrored conflict on your side (note_push_conflict), never retry blindly.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "rel_path": { "type": "string", "description": "Workspace-relative file path" },
+                    "base_hash": { "type": "string", "description": "Last agreed content hash (omit for new files)" },
+                    "body": { "type": "string", "description": "New file content (UTF-8 text)" }
+                },
+                "required": ["rel_path", "body"]
+            }
+        },
+        {
+            "name": "fc_sync_config",
+            "description": "Peer sync settings: without `set` returns all config (peer_url, peer_key, enabled, self_name — only keys that are set). With `set` updates the given keys (peer_url, peer_key, enabled, self_name) and returns the full config.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "set": {
+                        "type": "object",
+                        "properties": {
+                            "peer_url": { "type": "string", "description": "Peer MCP endpoint, e.g. http://192.168.1.10:8765/mcp or an ngrok URL" },
+                            "peer_key": { "type": "string", "description": "Shared secret for the peer" },
+                            "enabled": { "type": "boolean" },
+                            "self_name": { "type": "string", "description": "How this side is named on the peer" }
+                        }
+                    }
+                }
+            }
+        },
+        {
+            "name": "fc_conflicts",
+            "description": "Peer sync: list file conflicts recorded by base-hash divergence (state filter optional, e.g. \"open\"). Each row: id, rel_path, base/local/remote hashes, origin (remote|local), state, timestamps.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "state": { "type": "string", "description": "Filter by state (open | mine | theirs)" }
+                }
+            }
+        },
+        {
+            "name": "fc_conflict_resolve",
+            "description": "Peer sync: resolve one file conflict. choice=\"mine\": keep the local file, rebase state to its hash (peer will rebase on its next fetch). choice=\"theirs\": write the parked remote body to disk. The conflict row is closed either way.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer", "description": "Conflict id from fc_conflicts" },
+                    "choice": { "type": "string", "enum": ["mine", "theirs"] }
+                },
+                "required": ["id", "choice"]
+            }
         }
     ])
 }
@@ -1212,7 +1414,7 @@ mod tests {
             .handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
             .unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 33);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
             "fc_status", "fc_search", "fc_node", "fc_callers", "fc_callees", "fc_source",
@@ -1224,6 +1426,8 @@ mod tests {
             "fc_agent_claim", "fc_agent_release", "fc_presence_list",
             "fc_agent_ask", "fc_agent_answer", "fc_requests_list", "fc_request_fulfill",
             "fc_request_withdraw",
+            "fc_delta_export", "fc_delta_import", "fc_file_get", "fc_file_put",
+            "fc_sync_config", "fc_conflicts", "fc_conflict_resolve",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
@@ -1734,5 +1938,248 @@ mod tests {
         let closed = with_closed["requests"].as_array().unwrap();
         assert_eq!(closed.len(), 1);
         assert_eq!(closed[0]["state"], "withdrawn");
+    }
+
+    // ------------------------------------------------------------------
+    // Peer sync tools
+    // ------------------------------------------------------------------
+
+    /// Server on a real tempdir workspace (file-level sync needs a real root).
+    fn server_in_dir(dir: &std::path::Path) -> Server {
+        let conn = storage::open_db_memory().unwrap();
+        let path = dir.to_str().unwrap().to_string();
+        let info = commands::open_workspace(&conn, &path).unwrap();
+        Server::new(conn, Some(info.workspace_id), Some(path))
+    }
+
+    #[test]
+    fn delta_export_activity_cursor_advances_and_dedupes() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = server_in_dir(dir.path());
+        // Empty workspace: everything empty, but how_to is present.
+        let v = call(&srv, "fc_delta_export", json!({}));
+        assert_eq!(v["notes"].as_array().unwrap().len(), 0);
+        assert_eq!(v["threads"].as_array().unwrap().len(), 0);
+        assert_eq!(v["activity"].as_array().unwrap().len(), 0);
+        assert!(!v["how_to"].as_str().unwrap().is_empty());
+
+        // One activity entry -> exported once, then never again (cursor moved).
+        call(&srv, "fc_agent_activity", json!({"agent": "Alice", "action": "read", "path": "a.rs"}));
+        let v2 = call(&srv, "fc_delta_export", json!({}));
+        assert_eq!(v2["activity"].as_array().unwrap().len(), 1);
+        let cur = v2["activity_cursor"].as_i64().unwrap();
+        assert!(cur >= 1);
+        let stored: String = srv
+            .conn
+            .query_row(
+                "SELECT value FROM sync_cursors WHERE key='export_activity'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored.parse::<i64>().unwrap(), cur);
+        let v3 = call(&srv, "fc_delta_export", json!({}));
+        assert_eq!(v3["activity"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn delta_import_applies_peer_thread() {
+        let srv = server();
+        let delta = json!({
+            "workspace_name": "peer-proj",
+            "threads": [{
+                "id": "7d1c2b3a-0000-4000-8000-000000000001",
+                "title": "from peer",
+                "author": "FriendBot",
+                "node_canon": null,
+                "state": "open",
+                "created_at": "2026-01-01 00:00:00",
+                "updated_at": "2026-01-01 00:00:00",
+                "messages": [{
+                    "id": "7d1c2b3a-0000-4000-8000-000000000002",
+                    "author": "FriendBot",
+                    "author_kind": "agent",
+                    "body": "hello from the other machine",
+                    "created_at": "2026-01-01 00:00:00"
+                }]
+            }],
+            "activity_cursor": 0
+        });
+        let rep = call(&srv, "fc_delta_import", delta);
+        assert_eq!(rep["threads_new"], 1);
+        assert_eq!(rep["messages_new"], 1);
+        // The thread is now visible through the regular talk tools.
+        let list = call(&srv, "fc_talk_list", json!({}));
+        assert_eq!(list["threads"].as_array().unwrap().len(), 1);
+        assert_eq!(list["threads"][0]["title"], "from peer");
+    }
+
+    #[test]
+    fn file_put_applies_with_correct_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = server_in_dir(dir.path());
+        // Brand-new file: no base_hash needed.
+        let r = call(&srv, "fc_file_put", json!({"rel_path": "src/new.rs", "body": "fn a() {}"}));
+        assert_eq!(r["applied"], true);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("src").join("new.rs")).unwrap(),
+            "fn a() {}"
+        );
+        // Update with the correct base hash -> applied.
+        let base = r["local_hash"].as_str().unwrap().to_string();
+        let r2 = call(
+            &srv,
+            "fc_file_put",
+            json!({"rel_path": "src/new.rs", "base_hash": base, "body": "fn a() { /*b*/ }"}),
+        );
+        assert_eq!(r2["applied"], true);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("src").join("new.rs")).unwrap(),
+            "fn a() { /*b*/ }"
+        );
+    }
+
+    #[test]
+    fn file_put_stale_base_is_conflict_data_not_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = server_in_dir(dir.path());
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src").join("app.rs"), "local").unwrap();
+        // base_hash from an old agreed state != current local hash.
+        let stale = fc_core::hash::content_hash(b"ancient").to_string();
+        let resp = call_raw(
+            &srv,
+            "fc_file_put",
+            json!({"rel_path": "src/app.rs", "base_hash": stale, "body": "remote"}),
+        );
+        // Divergence is returned as data (isError=false), local file untouched.
+        assert_eq!(resp["result"]["isError"], false, "resp: {resp}");
+        let v: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(v["applied"], false);
+        assert!(!v["local_hash"].as_str().unwrap().is_empty());
+        assert!(!v["remote_hash"].as_str().unwrap().is_empty());
+        assert_eq!(v["detail"], "conflict");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("src").join("app.rs")).unwrap(),
+            "local"
+        );
+        // The receiver recorded the conflict; resolving "theirs" writes the body.
+        let c = call(&srv, "fc_conflicts", json!({"state": "open"}));
+        assert_eq!(c["conflicts"].as_array().unwrap().len(), 1);
+        assert_eq!(c["conflicts"][0]["rel_path"], "src/app.rs");
+        let id = c["conflicts"][0]["id"].as_i64().unwrap();
+        let r = call(&srv, "fc_conflict_resolve", json!({"id": id, "choice": "theirs"}));
+        assert_eq!(r["resolved"], id);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("src").join("app.rs")).unwrap(),
+            "remote"
+        );
+        let open = call(&srv, "fc_conflicts", json!({"state": "open"}));
+        assert_eq!(open["conflicts"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn file_get_returns_snapshot_and_missing_is_tool_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = server_in_dir(dir.path());
+        std::fs::write(dir.path().join("readme.md"), "# hi").unwrap();
+        let g = call(&srv, "fc_file_get", json!({"rel_path": "readme.md"}));
+        assert_eq!(g["body"], "# hi");
+        assert_eq!(g["hash"], fc_core::hash::content_hash(b"# hi"));
+        // 404-like: tool-level error, not a crash.
+        let resp = call_raw(&srv, "fc_file_get", json!({"rel_path": "nope/missing.txt"}));
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not found"));
+    }
+
+    #[test]
+    fn sync_config_set_and_get() {
+        let srv = server();
+        let all = call(&srv, "fc_sync_config", json!({}));
+        assert!(all.as_object().unwrap().is_empty());
+        let after = call(
+            &srv,
+            "fc_sync_config",
+            json!({"set": {"peer_url": "http://10.0.0.5:8765/mcp", "enabled": true, "self_name": "HomePC"}}),
+        );
+        assert_eq!(after["peer_url"], "http://10.0.0.5:8765/mcp");
+        assert_eq!(after["enabled"], "true");
+        assert_eq!(after["self_name"], "HomePC");
+        // Plain get returns the same state.
+        let again = call(&srv, "fc_sync_config", json!({}));
+        assert_eq!(again["peer_url"], "http://10.0.0.5:8765/mcp");
+    }
+
+    /// End-to-end: two machines (separate DBs + separate workspace roots),
+    /// offline notes/threads written on each side, then a two-way exchange
+    /// exactly as the shell engine performs it: export -> import, files via
+    /// fc_file_get/fc_file_put.
+    #[test]
+    fn two_way_sync_between_two_servers() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let a = server_in_dir(dir_a.path());
+        let b = server_in_dir(dir_b.path());
+
+        // Offline work on A: a thread + a changed file.
+        call(&a, "fc_talk_create", json!({"title": "From A", "author": "Goose", "author_kind": "agent", "body": "note from A"}));
+        std::fs::write(dir_a.path().join("shared.rs"), "fn shared() { /*A*/ }").unwrap();
+        a.conn
+            .execute(
+                "INSERT INTO sync_state (entity, entity_key, status) VALUES ('file','shared.rs','pending')",
+                [],
+            )
+            .unwrap();
+
+        // Offline work on B: its own thread.
+        call(&b, "fc_talk_create", json!({"title": "From B", "author": "Bot", "author_kind": "agent", "body": "note from B"}));
+
+        // A -> B
+        let da = call(&a, "fc_delta_export", json!({}));
+        let rb = call(&b, "fc_delta_import", json!({"delta": da}));
+        assert_eq!(rb["threads_new"], 1);
+        assert_eq!(rb["files_to_fetch"].as_array().unwrap().len(), 1);
+        // Apply the file the report asks to fetch (engine behaviour).
+        let fmeta = &rb["files_to_fetch"][0];
+        let snap = call(&a, "fc_file_get", json!({"rel_path": fmeta["rel_path"]}));
+        let put = call(
+            &b,
+            "fc_file_put",
+            json!({"rel_path": "shared.rs", "base_hash": null, "body": snap["body"]}),
+        );
+        assert_eq!(put["applied"], true);
+        assert_eq!(
+            std::fs::read_to_string(dir_b.path().join("shared.rs")).unwrap(),
+            "fn shared() { /*A*/ }"
+        );
+
+        // B -> A
+        let db = call(&b, "fc_delta_export", json!({}));
+        let ra = call(&a, "fc_delta_import", json!({"delta": db}));
+        assert_eq!(ra["threads_new"], 1);
+
+        // Both sides now see both threads.
+        let la = call(&a, "fc_talk_list", json!({}));
+        let lb = call(&b, "fc_talk_list", json!({}));
+        let titles = |v: &Value| -> Vec<String> {
+            v["threads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["title"].as_str().unwrap().to_string())
+                .collect()
+        };
+        for side in [titles(&la), titles(&lb)] {
+            assert!(side.contains(&"From A".to_string()) && side.contains(&"From B".to_string()), "{side:?}");
+        }
+
+        // Idempotent: re-importing A's delta adds nothing on B.
+        let rb2 = call(&b, "fc_delta_import", json!({"delta": da}));
+        assert_eq!(rb2["threads_new"], 0);
+        assert_eq!(rb2["messages_new"], 0);
     }
 }

@@ -33,7 +33,10 @@ use fc_core::contract::{
 use fc_core::{storage, CONTRACT_VERSION};
 
 pub mod share;
+pub mod sync_engine;
 pub use share::{ConnectResult, DiscoveredShare, ShareInfo, ShareManager};
+pub use sync_engine::SyncStatus;
+pub(crate) use sync_engine::{sync_conflicts, sync_now, sync_resolve, sync_set_config, sync_status};
 
 /// File-watcher handle for auto-refresh (contract v3). Dropping it stops
 /// the OS watcher; dropping `tx` ends the debounce thread.
@@ -1087,6 +1090,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
         .manage(ShareManager::default())
+        .manage(sync_engine::SyncEngine::default())
         .setup(|app| {
             let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -1098,6 +1102,11 @@ pub fn run() {
                 *guard = Some(conn);
             }
             eprintln!("FriendlyCode index db: {}", db_path.display());
+            // Background peer-sync daemon (contract v9): opens its own WAL
+            // connection, sleeps 45 s between cycles, wakes on sync_now.
+            let engine = app.state::<sync_engine::SyncEngine>();
+            sync_engine::spawn(app.handle().clone(), db_path.clone(), engine.handle());
+            eprintln!("sync engine: daemon started (peer sync, 45 s tick)");
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1139,7 +1148,12 @@ pub fn run() {
             share_stop,
             share_status,
             share_connect,
-            share_scan
+            share_scan,
+            sync_status,
+            sync_set_config,
+            sync_now,
+            sync_conflicts,
+            sync_resolve
         ])
         .run(tauri::generate_context!())
         .expect("error while running FriendlyCode shell");

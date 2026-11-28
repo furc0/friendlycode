@@ -26,9 +26,10 @@ const MIGRATION_0006: &str = include_str!("../migrations/0006_agent_talk.sql");
 const MIGRATION_0007: &str = include_str!("../migrations/0007_agent_presence.sql");
 const MIGRATION_0008: &str = include_str!("../migrations/0008_agent_requests.sql");
 const MIGRATION_0009: &str = include_str!("../migrations/0009_agent_activity.sql");
+const MIGRATION_0010: &str = include_str!("../migrations/0010_sync.sql");
 
 /// Latest schema version shipped with this build.
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// Open (or create) the index database and apply pending migrations.
 pub fn open_db(path: impl AsRef<Path>) -> Result<Connection, CoreError> {
@@ -86,6 +87,7 @@ pub fn migrate(conn: &Connection) -> Result<u32, CoreError> {
         (7, "agent_presence", MIGRATION_0007),
         (8, "agent_requests", MIGRATION_0008),
         (9, "agent_activity", MIGRATION_0009),
+        (10, "sync", MIGRATION_0010),
     ];
     for (version, name, sql) in migrations {
         if *version <= current {

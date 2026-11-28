@@ -1071,6 +1071,53 @@ function mockRequestWithdraw(requestId: string, by: string): AgentRequest {
 }
 
 // ---------------------------------------------------------------------------
+// Peer sync (contract v9): in-memory engine stub for mock mode
+// ---------------------------------------------------------------------------
+
+interface MockSyncStatus {
+  enabled: boolean;
+  peer_url: string;
+  last_run_at: string | null;
+  last_error: string | null;
+  last_pull: { threads: number; messages: number; notes: number; files: number } | null;
+  last_push: { files: number; notes: number } | null;
+  conflicts_open: number;
+}
+
+const mockSync: MockSyncStatus = {
+  enabled: false,
+  peer_url: "",
+  last_run_at: null,
+  last_error: null,
+  last_pull: null,
+  last_push: null,
+  conflicts_open: 0,
+};
+
+const mockSyncConflicts = [
+  {
+    id: "conf-mock-1",
+    rel_path: "src/player.rs",
+    local_hash: "a1b2c3d4e5f60718",
+    remote_hash: "9f8e7d6c5b4a3210",
+    origin: "Masha",
+    created_at: mockNow(),
+  },
+];
+mockSync.conflicts_open = mockSyncConflicts.length;
+
+function mockSyncNow(): MockSyncStatus {
+  if (!mockSync.enabled || !mockSync.peer_url) {
+    throw new Error("sync is disabled or peer_url is not set");
+  }
+  mockSync.last_run_at = mockNow();
+  mockSync.last_error = null;
+  mockSync.last_pull = { threads: 2, messages: 7, notes: 1, files: 3 };
+  mockSync.last_push = { files: 2, notes: 1 };
+  return { ...mockSync };
+}
+
+// ---------------------------------------------------------------------------
 // MCP share (contract v8): in-memory virtual share server for mock mode
 // ---------------------------------------------------------------------------
 
@@ -1407,6 +1454,28 @@ async function mockInvoke(
       return mockShareConnect(args?.url, args?.code);
     case "share_scan":
       return mockShareScan();
+    case "sync_status":
+      return { ...mockSync };
+    case "sync_set_config": {
+      const q = (args?.query ?? args) as unknown as Record<string, unknown>;
+      if (typeof q?.peer_url === "string") mockSync.peer_url = q.peer_url.trim();
+      if (typeof q?.enabled === "boolean") mockSync.enabled = q.enabled;
+      return null;
+    }
+    case "sync_now":
+      mockSyncNow();
+      return null;
+    case "sync_conflicts":
+      return mockSyncConflicts.map((c) => ({ ...c }));
+    case "sync_resolve": {
+      const q = (args?.query ?? args) as unknown as Record<string, unknown>;
+      const id = typeof q?.id === "string" ? q.id : "";
+      const i = mockSyncConflicts.findIndex((c) => c.id === id);
+      if (i < 0) throw new Error(`mock: no conflict "${id}"`);
+      mockSyncConflicts.splice(i, 1);
+      mockSync.conflicts_open = mockSyncConflicts.length;
+      return null;
+    }
     default:
       throw new Error(`mock mode: unknown command "${cmd}"`);
   }

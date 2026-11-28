@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../lib/i18n";
+import { SyncPanel } from "./SyncPanel";
 import {
   copyText,
   shareConnect,
@@ -11,10 +12,18 @@ import {
   type ShareMode,
 } from "../lib/share";
 
+/** Top-level dialog tabs: MCP sharing vs peer sync (contract v9). */
+export type ShareTab = "share" | "sync";
+
 interface Props {
   /** Open/close the dialog. */
   open: boolean;
   onClose: () => void;
+  /** Active top-level tab (controlled: the header sync indicator opens "sync"). */
+  tab: ShareTab;
+  onTab: (tab: ShareTab) => void;
+  /** Open sync conflicts (header poll) — badge on the Sync tab. */
+  syncConflictsBadge?: number;
   /** Live share info (polled by App every 5 s; null = not shared). */
   info: ShareInfo | null;
   /** Re-poll share_status now (right after start/stop). */
@@ -37,7 +46,7 @@ type Copied = "url" | "key" | "config" | "local" | "remote" | null;
  * buttons, scan the LAN for a friend's share and connect to it, receiving a
  * ready-to-paste MCP client config.
  */
-export function SharePanel({ open, onClose, info, onRefresh, workspaceRoot }: Props) {
+export function SharePanel({ open, onClose, tab, onTab, syncConflictsBadge, info, onRefresh, workspaceRoot }: Props) {
   const { t } = useI18n();
   // --- my share -------------------------------------------------------------
   const [mode, setMode] = useState<ShareMode>("lan");
@@ -217,6 +226,37 @@ export function SharePanel({ open, onClose, info, onRefresh, workspaceRoot }: Pr
             ✕
           </button>
         </div>
+        {/* --- top-level tabs: sharing vs sync ------------------------------- */}
+        <div className="share-segment" role="tablist" aria-label={t("share.tabs")}>
+          <button
+            className={`btn talk-tab${tab === "share" ? " talk-tab-active" : ""}`}
+            role="tab"
+            aria-selected={tab === "share"}
+            onClick={() => onTab("share")}
+            data-testid="share-tab-share"
+          >
+            {t("share.tab.share")}
+          </button>
+          <button
+            className={`btn talk-tab${tab === "sync" ? " talk-tab-active" : ""}`}
+            role="tab"
+            aria-selected={tab === "sync"}
+            onClick={() => onTab("sync")}
+            data-testid="share-tab-sync"
+          >
+            {t("share.tab.sync")}
+            {(syncConflictsBadge ?? 0) > 0 && (
+              <span className="talk-badge" data-testid="share-tab-sync-badge">
+                {syncConflictsBadge}
+              </span>
+            )}
+          </button>
+        </div>
+
+        {tab === "sync" ? (
+          <SyncPanel active={open} />
+        ) : (
+          <>
         <p className="hint">{t("share.subtitle")}</p>
 
         {/* --- mode segment -------------------------------------------------- */}
@@ -480,6 +520,8 @@ export function SharePanel({ open, onClose, info, onRefresh, workspaceRoot }: Pr
             </div>
           )}
         </div>
+          </>
+        )}
       </div>
     </div>
   );
