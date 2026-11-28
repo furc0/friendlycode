@@ -967,6 +967,7 @@ export default function App() {
         onClose={() => setShareOpen(false)}
         info={share.info}
         onRefresh={share.refresh}
+        workspaceRoot={workspace?.root ?? null}
       />
       {helpOpen && (
         <div

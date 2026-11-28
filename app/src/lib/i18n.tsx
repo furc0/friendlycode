@@ -335,6 +335,18 @@ const EN = {
     "ngrok mode requires ngrok to be installed and in PATH (ngrok.com).",
   "share.mapTipLan": "Project shared: LAN :{port}",
   "share.mapTipNgrok": "Project shared: ngrok tunnel",
+  "share.agent.title": "Connect an agent",
+  "share.agent.tabLocal": "Local agent (this PC)",
+  "share.agent.tabRemote": "Remote agent (via ngrok/LAN)",
+  "share.agent.exeNote":
+    "path to fc-mcp.exe from the installation folder",
+  "share.agent.wsPlaceholder": "<path to the workspace>",
+  "share.agent.codePlaceholder": "<access code>",
+  "share.agent.remoteOffline":
+    "Start the share above — the URL and code will be filled in automatically.",
+  "share.agent.remotePlaceholder": "http://<this-PC-IP>:8899/mcp",
+  "share.agent.hint":
+    "After connecting, the agent calls fc_join and immediately sees all agents, threads and history.",
 } as const;
 
 export type TKey = keyof typeof EN;
@@ -637,6 +649,17 @@ const RU: Record<TKey, string> = {
     "Для режима ngrok нужен установленный ngrok в PATH (ngrok.com).",
   "share.mapTipLan": "Проект расшарен: LAN :{port}",
   "share.mapTipNgrok": "Проект расшарен: туннель ngrok",
+  "share.agent.title": "Подключение агента",
+  "share.agent.tabLocal": "Локальный агент (на этом ПК)",
+  "share.agent.tabRemote": "Удалённый агент (через ngrok/LAN)",
+  "share.agent.exeNote": "путь к fc-mcp.exe из папки установки",
+  "share.agent.wsPlaceholder": "<путь к воркспейсу>",
+  "share.agent.codePlaceholder": "<код доступа>",
+  "share.agent.remoteOffline":
+    "Запустите шаринг выше — URL и код подставятся автоматически.",
+  "share.agent.remotePlaceholder": "http://<IP-этого-ПК>:8899/mcp",
+  "share.agent.hint":
+    "Агент после подключения вызывает fc_join — и сразу видит всех агентов, треды и историю.",
 };
 
 const DICT: Record<Lang, Record<TKey, string>> = { en: EN, ru: RU };

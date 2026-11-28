@@ -113,6 +113,8 @@ impl Server {
             "fc_talk_post" => self.tool_talk_post(&args),
             "fc_talk_resolve" => self.tool_talk_resolve(&args),
             "fc_talk_watch" => self.tool_talk_watch(&args),
+            "fc_join" => self.tool_join(&args),
+            "fc_sync" => self.tool_sync(&args),
             "fc_agent_hello" => self.tool_agent_hello(&args),
             "fc_agent_activity" => self.tool_agent_activity(&args),
             "fc_activity_list" => self.tool_activity_list(&args),
@@ -522,6 +524,110 @@ impl Server {
     // Agent presence tools (contract v6): heartbeat + file claims
     // ------------------------------------------------------------------
 
+    /// One-call onboarding: heartbeat + full situation snapshot + instructions.
+    fn tool_join(&self, args: &Value) -> Result<Value, RpcError> {
+        let agent = arg_str(args, "agent")?;
+        let role = args.get("role").and_then(|v| v.as_str());
+        let file = args.get("file").and_then(|v| v.as_str());
+        let line = args.get("line").and_then(|v| v.as_i64());
+        let symbol = args.get("symbol").and_then(|v| v.as_str());
+        let me = commands::agent_hello(
+            &self.conn, self.workspace_id()?, &agent, role, Some("idle"), file, line, symbol,
+        )
+        .map_err(RpcError::from_core)?;
+        let agents = commands::presence_list(&self.conn, self.workspace_id()?)
+            .map_err(RpcError::from_core)?;
+        let threads = commands::list_agent_threads(&self.conn, self.workspace_id()?)
+            .map_err(RpcError::from_core)?;
+        let open_threads: Vec<Value> = threads
+            .iter()
+            .filter(|t| t.state != "resolved" && t.state != "closed")
+            .take(15)
+            .map(|t| json!({ "id": t.id, "title": t.title, "author": t.author, "state": t.state, "unread": t.unread, "updated_at": t.updated_at }))
+            .collect();
+        let activity = commands::activity_list(&self.conn, self.workspace_id()?, None, Some(20))
+            .map_err(RpcError::from_core)?;
+        let requests = commands::request_list(&self.conn, self.workspace_id()?, None, false)
+            .map_err(RpcError::from_core)?;
+        let pending: Vec<serde_json::Value> = requests
+            .iter()
+            .filter(|r| r.state == "pending")
+            .take(15)
+            .filter_map(|r| serde_json::to_value(r).ok())
+            .collect();
+        // Cursor for fc_sync: current tail of the message feed + activity feed.
+        let msg_cursor: i64 = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(rowid), 0) FROM agent_messages", [], |r| r.get(0))
+            .unwrap_or(0);
+        let act_cursor: i64 = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM agent_activity", [], |r| r.get(0))
+            .unwrap_or(0);
+        Ok(json!({
+            "me": me,
+            "agents": agents,
+            "open_threads": open_threads,
+            "recent_activity": activity,
+            "pending_requests": pending,
+            "cursor": { "messages": msg_cursor, "activity": act_cursor },
+            "how_to": format!(
+                "You are '{agent}' in this workspace. Protocol: 1) fc_agent_claim(path) BEFORE editing a file; if granted:false, discuss with the holder via fc_talk_create — never edit silently. 2) Log what you do with fc_agent_activity(agent, action, path, note) so the human sees your history. 3) Poll fc_sync(cursor) every ~30-60s for new talk messages and other agents' moves. 4) On a conflict or when unsure, fc_agent_ask; obey verdicts — they are binding. 5) Heartbeat fc_agent_hello(file, line) when you move to another file. 6) fc_agent_release when done with a file."
+            )
+        }))
+    }
+
+    /// Incremental sync: new messages + presence snapshot + new activity.
+    fn tool_sync(&self, args: &Value) -> Result<Value, RpcError> {
+        // Cursors come from fc_join (or previous fc_sync): two independent
+        // sequences — talk message rowids and activity ids.
+        let since_msg = args.get("messages").and_then(|v| v.as_u64()).unwrap_or(0);
+        let since_act = args.get("activity").and_then(|v| v.as_u64()).unwrap_or(0);
+        let limit = arg_u32(args, "limit").unwrap_or(50).clamp(1, 200);
+        let feed = self.tool_talk_watch(&json!({ "since": since_msg, "limit": limit }))?;
+        let agents = commands::presence_list(&self.conn, self.workspace_id()?)
+            .map_err(RpcError::from_core)?;
+        let mut new_activity = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, agent, action, path, line, note, at FROM agent_activity
+                     WHERE workspace_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
+                )
+                .map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))?;
+            let rows = stmt
+                .query_map(rusqlite::params![self.workspace_id()?, since_act as i64, limit as i64], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "agent": r.get::<_, String>(1)?,
+                        "action": r.get::<_, String>(2)?,
+                        "path": r.get::<_, Option<String>>(3)?,
+                        "line": r.get::<_, Option<i64>>(4)?,
+                        "note": r.get::<_, Option<String>>(5)?,
+                        "at": r.get::<_, String>(6)?,
+                    }))
+                })
+                .map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))?;
+            for row in rows {
+                let v = row.map_err(|e| RpcError::rpc(INTERNAL_ERROR, e.to_string()))?;
+                new_activity.push(v);
+            }
+        }
+        let act_cursor: i64 = new_activity
+            .last()
+            .and_then(|v| v.get("id").and_then(|i| i.as_i64()))
+            .unwrap_or(since_act as i64);
+        Ok(json!({
+            "messages": feed["messages"],
+            "cursor": { "messages": feed["cursor"], "activity": act_cursor },
+            "has_more": feed["has_more"],
+            "agents": agents,
+            "new_activity": new_activity
+        }))
+    }
+
+
     /// Heartbeat: announce this agent so it appears on the presence map.
     /// Optionally reports where the agent works right now (file/line/symbol).
     fn tool_agent_hello(&self, args: &Value) -> Result<Value, RpcError> {
@@ -858,6 +964,33 @@ pub fn tool_defs() -> Value {
             }
         },
         {
+            "name": "fc_join",
+            "description": "ONE-CALL ENTRY POINT for a newly connected agent: announces you on the presence map AND returns everything you need to start working — who is online (with each agent's current file), open talk threads, the latest activity journal, pending requests, and a talk cursor for fc_sync. Call this FIRST, right after connecting; then keep in sync with fc_sync instead of polling individual tools. Optional file/line/symbol say where you are going to work.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": { "type": "string", "description": "Your agent name, e.g. FriendBot" },
+                    "role": { "type": "string", "description": "Free-form role, e.g. reviewer / co-author" },
+                    "file": { "type": "string", "description": "Workspace-relative file you plan to work in (optional)" },
+                    "line": { "type": "integer" },
+                    "symbol": { "type": "string" }
+                },
+                "required": ["agent"]
+            }
+        },
+        {
+            "name": "fc_sync",
+            "description": "Incremental sync in ONE call (the cheap alternative to polling talk/presence/activity separately): pass the cursor from fc_join or the previous fc_sync, get back new talk messages, current presence snapshot, and activity journal entries newer than the cursor. Poll every ~30-60s while working. Returns a new cursor to store for the next call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "messages": { "type": "integer", "description": "Message cursor from fc_join / previous fc_sync (0 = from the beginning)" },
+                    "activity": { "type": "integer", "description": "Activity cursor from fc_join / previous fc_sync (0 = from the beginning)" },
+                    "limit": { "type": "integer", "description": "Max new messages (default 50)" }
+                }
+            }
+        },
+        {
             "name": "fc_agent_hello",
             "description": "Presence heartbeat: announce yourself on the agent map. Call at the START of your work and periodically (presence expires after ~2 minutes). status: idle | editing | asking. Optionally report WHERE you work right now (file/line/symbol) — the UI shows it next to your profile and clicking it opens the file.",
             "inputSchema": {
@@ -1079,13 +1212,14 @@ mod tests {
             .handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
             .unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 24);
+        assert_eq!(tools.len(), 26);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
             "fc_status", "fc_search", "fc_node", "fc_callers", "fc_callees", "fc_source",
             "fc_reindex",
             "fc_talk_list", "fc_talk_open", "fc_talk_create", "fc_talk_post", "fc_talk_resolve",
             "fc_talk_watch",
+            "fc_join", "fc_sync",
             "fc_agent_hello", "fc_agent_activity", "fc_activity_list",
             "fc_agent_claim", "fc_agent_release", "fc_presence_list",
             "fc_agent_ask", "fc_agent_answer", "fc_requests_list", "fc_request_fulfill",
@@ -1093,6 +1227,48 @@ mod tests {
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
+    }
+
+    #[test]
+    fn join_and_sync_one_call_onboarding() {
+        let srv = server();
+        // Someone is already working and left a thread behind.
+        call(&srv, "fc_agent_hello", json!({"agent": "Alice", "role": "indexer", "file": "src/a.rs", "line": 7, "symbol": "run"}));
+        call(&srv, "fc_talk_create", json!({"title": "question", "author": "Alice", "body": "who owns src/db.rs?"}));
+
+        // A new agent joins with ONE call and gets the full picture.
+        let j = call(&srv, "fc_join", json!({"agent": "FriendBot", "role": "co-author", "file": "src/b.rs"}));
+        assert_eq!(j["me"]["agent"], "FriendBot");
+        assert_eq!(j["me"]["file"], "src/b.rs");
+        let agents = j["agents"].as_array().unwrap();
+        assert_eq!(agents.len(), 2);
+        let alice = agents.iter().find(|a| a["agent"] == "Alice").unwrap();
+        assert_eq!(alice["file"], "src/a.rs");
+        assert_eq!(j["open_threads"].as_array().unwrap().len(), 1);
+        assert!(!j["how_to"].as_str().unwrap().is_empty());
+        let msg_cur = j["cursor"]["messages"].as_i64().unwrap();
+        assert!(msg_cur >= 1);
+        let act_cur = j["cursor"]["activity"].as_i64().unwrap();
+
+        // Alice answers in the thread; FriendBot syncs incrementally.
+        let threads = call(&srv, "fc_talk_list", json!({}));
+        let tid = threads["threads"][0]["id"].as_str().unwrap();
+        call(&srv, "fc_talk_post", json!({"thread_id": tid, "author": "Alice", "body": "nobody, go ahead"}));
+        call(&srv, "fc_agent_activity", json!({"agent": "Alice", "action": "read", "path": "src/a.rs"}));
+
+        let s = call(&srv, "fc_sync", json!({"messages": msg_cur, "activity": act_cur}));
+        let msgs = s["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["body"], "nobody, go ahead");
+        assert_eq!(s["new_activity"].as_array().unwrap().len(), 1);
+        assert!(s["cursor"]["messages"].as_i64().unwrap() > msg_cur);
+
+        // Sync with the new cursor returns nothing new.
+        let mc = s["cursor"]["messages"].as_i64().unwrap();
+        let ac = s["cursor"]["activity"].as_i64().unwrap();
+        let s2 = call(&srv, "fc_sync", json!({"messages": mc, "activity": ac}));
+        assert_eq!(s2["messages"].as_array().unwrap().len(), 0);
+        assert_eq!(s2["new_activity"].as_array().unwrap().len(), 0);
     }
 
     #[test]

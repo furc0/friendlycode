@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../lib/i18n";
 import {
   copyText,
@@ -19,10 +19,17 @@ interface Props {
   info: ShareInfo | null;
   /** Re-poll share_status now (right after start/stop). */
   onRefresh: () => Promise<void>;
+  /** Current workspace root (App state) — embedded into the local agent
+   *  stdio config so the human does not have to hunt for the path. */
+  workspaceRoot?: string | null;
 }
 
+/** Placeholder path of the MCP bridge binary: the UI has no way to know the
+ *  real install location, so the shell's default folder is shown. */
+const FC_MCP_EXE = "C:\\Program Files\\FriendlyCode\\fc-mcp.exe";
+
 /** Which thing was copied last — drives the "Скопировано" flash. */
-type Copied = "url" | "key" | "config" | null;
+type Copied = "url" | "key" | "config" | "local" | "remote" | null;
 
 /**
  * SharePanel — modal dialog (same shell style as AgentTalk): start/stop the
@@ -30,7 +37,7 @@ type Copied = "url" | "key" | "config" | null;
  * buttons, scan the LAN for a friend's share and connect to it, receiving a
  * ready-to-paste MCP client config.
  */
-export function SharePanel({ open, onClose, info, onRefresh }: Props) {
+export function SharePanel({ open, onClose, info, onRefresh, workspaceRoot }: Props) {
   const { t } = useI18n();
   // --- my share -------------------------------------------------------------
   const [mode, setMode] = useState<ShareMode>("lan");
@@ -47,6 +54,8 @@ export function SharePanel({ open, onClose, info, onRefresh }: Props) {
   const [connecting, setConnecting] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
   const [config, setConfig] = useState<string | null>(null);
+  // --- ready agent configs ("how to connect an agent" section) --------------
+  const [agentTab, setAgentTab] = useState<"local" | "remote">("local");
 
   // Reset the transient connect state each time the dialog opens.
   useEffect(() => {
@@ -139,10 +148,50 @@ export function SharePanel({ open, onClose, info, onRefresh }: Props) {
     }
   }, [url, code, t]);
 
-  if (!open) return null;
-
   const running = info !== null;
   const shareUrl = info?.public_url ?? info?.url ?? "";
+
+  // Ready-to-paste MCP configs for an agent: stdio (same PC) and streamable
+  // HTTP (ngrok/LAN). Values come from the live share info when available;
+  // placeholders keep the block useful before the share is started.
+  const localConfig = useMemo(
+    () =>
+      JSON.stringify(
+        {
+          mcpServers: {
+            friendlycode: {
+              command: FC_MCP_EXE,
+              args: ["--workspace", workspaceRoot || t("share.agent.wsPlaceholder")],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    [workspaceRoot, t],
+  );
+  const remoteUrl = info
+    ? info.public_url ??
+      (info.host ? `http://${info.host}:${info.port}/mcp` : shareUrl)
+    : t("share.agent.remotePlaceholder");
+  const remoteConfig = useMemo(
+    () =>
+      JSON.stringify(
+        {
+          mcpServers: {
+            friendlycode: {
+              url: remoteUrl,
+              headers: { Authorization: `Bearer ${info?.key ?? t("share.agent.codePlaceholder")}` },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    [remoteUrl, info, t],
+  );
+
+  if (!open) return null;
 
   return (
     <div
@@ -280,6 +329,64 @@ export function SharePanel({ open, onClose, info, onRefresh }: Props) {
         ) : (
           <p className="hint share-stopped">{t("share.stopped")}</p>
         )}
+
+        {/* --- how to connect an agent ----------------------------------------- */}
+        <div className="share-connect">
+          <div className="share-section-title">{t("share.agent.title")}</div>
+          <div className="share-segment" role="tablist" aria-label={t("share.agent.title")}>
+            <button
+              className={`btn talk-tab${agentTab === "local" ? " talk-tab-active" : ""}`}
+              role="tab"
+              aria-selected={agentTab === "local"}
+              onClick={() => setAgentTab("local")}
+              data-testid="share-agent-tab-local"
+            >
+              {t("share.agent.tabLocal")}
+            </button>
+            <button
+              className={`btn talk-tab${agentTab === "remote" ? " talk-tab-active" : ""}`}
+              role="tab"
+              aria-selected={agentTab === "remote"}
+              onClick={() => setAgentTab("remote")}
+              data-testid="share-agent-tab-remote"
+            >
+              {t("share.agent.tabRemote")}
+            </button>
+          </div>
+          {agentTab === "local" ? (
+            <div className="share-config" data-testid="share-config-local">
+              <div className="share-config-head">
+                <span className="hint">{t("share.agent.exeNote")}</span>
+                <button
+                  className="btn"
+                  onClick={() => void doCopy("local", localConfig)}
+                  data-testid="share-copy-local"
+                >
+                  {copied === "local" ? t("share.copied") : t("share.copy")}
+                </button>
+              </div>
+              <pre className="share-config-json mono">{localConfig}</pre>
+            </div>
+          ) : (
+            <>
+              {!running && <p className="hint">{t("share.agent.remoteOffline")}</p>}
+              <div className="share-config" data-testid="share-config-remote">
+                <div className="share-config-head">
+                  <span className="hint mono">{remoteUrl}</span>
+                  <button
+                    className="btn"
+                    onClick={() => void doCopy("remote", remoteConfig)}
+                    data-testid="share-copy-remote"
+                  >
+                    {copied === "remote" ? t("share.copied") : t("share.copy")}
+                  </button>
+                </div>
+                <pre className="share-config-json mono">{remoteConfig}</pre>
+              </div>
+            </>
+          )}
+          <p className="hint">{t("share.agent.hint")}</p>
+        </div>
 
         {/* --- connect to a friend --------------------------------------------- */}
         <div className="share-connect">
