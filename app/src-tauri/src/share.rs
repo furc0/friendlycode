@@ -246,6 +246,57 @@ pub fn gen_key() -> String {
     out
 }
 
+/// Persistent share key: read `share_key` from sync_config, generate+store on
+/// first run. Why: the friend's client (and the agent's peer_key) must not
+/// change every time the share restarts — a rotating 6-char code forced the
+/// friend to re-paste the password after every app restart.
+pub fn persistent_key(conn: Option<&rusqlite::Connection>) -> String {
+    if let Some(c) = conn {
+        if let Ok(Some(k)) = fc_core::sync::config_get(c, "share_key") {
+            let k = k.trim().to_string();
+            if !k.is_empty() {
+                return k;
+            }
+        }
+        let k = gen_key();
+        // Best-effort: if the write fails we still serve with a fresh key
+        // (same behavior as before this feature), just not persistent.
+        let _ = fc_core::sync::config_set(c, "share_key", &k);
+        return k;
+    }
+    gen_key()
+}
+
+/// Persistent public tunnel domain (ngrok reserved/static domain, e.g.
+/// "my-name.ngrok-free.app"). When set, ngrok is started with `--url` so the
+/// address the friend dials never changes; otherwise ngrok picks a random
+/// subdomain (old behavior).
+pub fn share_domain(conn: Option<&rusqlite::Connection>) -> String {
+    conn.and_then(|c| fc_core::sync::config_get(c, "share_domain").ok().flatten())
+        .map(|s| s.trim().trim_start_matches("https://").trim_start_matches("http://")
+            .trim_end_matches('/').to_string())
+        .unwrap_or_default()
+}
+
+/// Build ngrok CLI args for the local fc-mcp port. With a reserved domain the
+/// tunnel gets a stable public URL (`--url`); without it — a random one.
+/// Kept pure so unit tests pin the exact argv (ERR_NGROK_8012 regression
+/// requires the explicit IPv4 target — do not "simplify" it back to a port).
+pub fn ngrok_args(port: u16, domain: &str) -> Vec<String> {
+    let mut a: Vec<String> = Vec::new();
+    let d = domain.trim();
+    if !d.is_empty() {
+        a.push(format!("--url=https://{d}"));
+    }
+    a.push("http".into());
+    a.push(format!("http://127.0.0.1:{port}"));
+    a.push("--log".into());
+    a.push("stdout".into());
+    a.push("--log-format".into());
+    a.push("json".into());
+    a
+}
+
 /// Start at `base`; on "address in use" (os error 10048 / generic AddrInUse)
 /// probe base+1 … base+20 with a throwaway bind.
 pub fn pick_port(base: u16) -> Result<u16, String> {
@@ -718,7 +769,11 @@ impl ShareManager {
         let exe = find_fc_mcp()?;
         let base = port.unwrap_or(8899);
         let port = pick_port(base)?;
-        let key = gen_key();
+        // Persistent key + optional reserved tunnel domain: the friend's
+        // password and (with a reserved domain) the address stay the same
+        // across restarts.
+        let key = persistent_key(conn);
+        let domain = share_domain(conn);
         let name = discover_name(conn);
         let host = lan_ip();
 
@@ -761,19 +816,7 @@ impl ShareManager {
                 // the server is alive. 127.0.0.1 removes the ambiguity.
                 let (ng_proc, ng_out) = spawn_child(
                     &ng,
-                    &[
-                        "http".into(),
-                        format!("http://127.0.0.1:{port}"),
-                        // NOTE: ngrok 3.39 CLI has no --compression (it moved
-                        // to cloud traffic policies); the edge already does
-                        // TLS+edge compression. Native gzip on our side is
-                        // unnecessary for JSON-RPC payloads at LAN/tunnel
-                        // latency measured ~200 ms/req via ngrok.
-                        "--log".into(),
-                        "stdout".into(),
-                        "--log-format".into(),
-                        "json".into(),
-                    ],
+                    &ngrok_args(port, &domain),
                     job.as_ref(),
                 )?;
                 procs.push(SendHandle(ng_proc));
@@ -1011,6 +1054,48 @@ pub fn share_scan(timeout_ms: Option<u64>) -> Vec<DiscoveredShare> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_key_is_stable_across_calls() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE sync_config (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)",
+            [],
+        )
+        .unwrap();
+        let k1 = persistent_key(Some(&conn));
+        let k2 = persistent_key(Some(&conn));
+        assert_eq!(k1, k2, "share key must survive restarts");
+        assert_eq!(k1.len(), 6);
+        // Without a DB we still get a usable (non-persistent) key.
+        assert_eq!(persistent_key(None).len(), 6);
+    }
+
+    #[test]
+    fn ngrok_args_pin_ipv4_target_and_domain() {
+        let a = ngrok_args(8899, "");
+        assert_eq!(a[0], "http");
+        assert_eq!(a[1], "http://127.0.0.1:8899", "ERR_NGROK_8012 regression");
+        assert!(!a.iter().any(|s| s.starts_with("--url")), "no domain -> no --url");
+
+        let b = ngrok_args(8899, "my-fc.ngrok-free.app");
+        assert_eq!(b[0], "--url=https://my-fc.ngrok-free.app");
+        assert_eq!(b[1], "http");
+        assert_eq!(b[2], "http://127.0.0.1:8899");
+    }
+
+    #[test]
+    fn share_domain_strips_scheme_and_slash() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE sync_config (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)",
+            [],
+        )
+        .unwrap();
+        fc_core::sync::config_set(&conn, "share_domain", "https://x.ngrok.app/").unwrap();
+        assert_eq!(share_domain(Some(&conn)), "x.ngrok.app");
+        assert_eq!(share_domain(None), "");
+    }
 
     #[test]
     fn key_is_6_chars_from_alphabet_and_unique() {
